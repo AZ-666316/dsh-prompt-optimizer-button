@@ -9,13 +9,15 @@ description:
     model you already selected: it classifies the scenario (paper / repo evaluation / agent task /
     daily question / English writing), returns a compact three-check diagnosis panel (is acceptance
     testable? missing information or capability? raising depth or widening scope?), and lets you
-    pin a scenario manually. Repo evaluation rewrites a one-line "can I use this project?" draft
-    into a decision chain: project identity, first-hand facts with dates, environment fit,
-    minimal verification, and a three-way conclusion with falsification conditions.
-    The draft is replaced in place, with no extra chat turn.
+    pin a scenario manually. A running rewrite can be stopped without writing a half result back,
+    a selected fragment can be rewritten on its own, and every rewrite keeps an undo history per
+    session in the browser (up to ten steps). Files attached with @ are never
+    rewritten and never sent: only your text changes. The draft is replaced in
+    place, with no extra chat turn.
   zh: >-
     DSH 输入框内的提示词优化器。点一下就用当前选中的模型就地改写草稿：自动识别场景（论文 /
     项目评估 / 派活 / 日常 / 英文），弹出三自检诊断面板（验收能否机器判定？缺信息还是缺能力？
-    在抬深度还是扩范围？），并可手动钉住场景。项目评估场景会把「这个能用吗」这类一句话草稿
-    改写成决策链：项目身份、带日期的一手事实、环境匹配、最小验证、三选一结论与可证伪条件。
-    改写结果直接替换输入框草稿，不新增对话轮次。
+    在抬深度还是扩范围？），并可手动钉住场景。改写进行中可随时停止，不会写回半截结果；也可以
+    只润色选中的片段；每一轮改写都能撤销，撤销历史按会话存在本机浏览器，最多 10 步。
+    用 @ 附上的文件不会被改写、也不会进入这次请求，只改文字。改写结果直接替换输入框草稿，
+    不新增对话轮次。

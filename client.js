@@ -63,6 +63,7 @@ window.__ModuleLoader__.load({
       'panel.retry': '重新润色',
       'panel.empty': '输入框是空的，先写一句需求。',
       'panel.partial': '只替换了选中的片段',
+      'panel.files': '附加的文件不参与润色：只改写文字，文件引用原样保留。',
       'scenario.auto': '自动',
       'scenario.repo': '评估',
       'scenario.paper': '论文',
@@ -114,6 +115,7 @@ window.__ModuleLoader__.load({
       'panel.retry': 'Rewrite again',
       'panel.empty': 'The composer is empty — write a requirement first.',
       'panel.partial': 'Only the selected text was replaced.',
+      'panel.files': 'Attached files are not rewritten: only your text changes, the file references stay.',
       'scenario.auto': 'Auto',
       'scenario.repo': 'Evaluate',
       'scenario.paper': 'Paper',
@@ -784,7 +786,8 @@ window.__ModuleLoader__.load({
       const before = typeof entry?.before === 'string' ? entry.before : '';
       const after = typeof entry?.after === 'string' ? entry.after : '';
       if (after === '') return next;
-      next.push({ before, after });
+      const beforeReferences = normaliseUndoReferences(entry?.beforeReferences);
+      next.push({ before, after, ...(beforeReferences === null ? {} : { beforeReferences }) });
       return next.length > UNDO_LIMIT ? next.slice(next.length - UNDO_LIMIT) : next;
     }
 
@@ -828,7 +831,8 @@ window.__ModuleLoader__.load({
           const before = typeof entry.before === 'string' ? entry.before : '';
           const after = typeof entry.after === 'string' ? entry.after : '';
           if (after === '') continue;
-          stack.push({ before, after });
+          const beforeReferences = normaliseUndoReferences(entry.beforeReferences);
+          stack.push({ before, after, ...(beforeReferences === null ? {} : { beforeReferences }) });
         }
         return stack.slice(-UNDO_LIMIT);
       } catch {
@@ -901,6 +905,157 @@ window.__ModuleLoader__.load({
       const located = locateSelection(draft, selected, approximateStart);
       if (located === null) return null;
       return { text: selected, start: located.start, end: located.end };
+    }
+
+    // ── attachments: chips are references, not prompt text (v0.5.3) ────────
+    /**
+     * `state.draft` is the composer's clipboard text, so an attached file shows up
+     * in it as the chip's own text (`@relative/path`), not as file contents. That
+     * text is a pointer to an attachment; rewriting it would garble the reference
+     * and feed paths to the model as if they were prose. So the rewrite only sees
+     * the surrounding text and every chip is swapped for a `[[n]]` placeholder
+     * that the host model is told to keep verbatim; the chips are rebuilt from
+     * `state.occurrences` after the answer comes back.
+     * @param {{ draft?: unknown, occurrences?: unknown }} state composer input state
+     * @returns {Array<{ offset: number, length: number, clipboardText: string }>}
+     */
+    function readOccurrences(state) {
+      if (state === null || typeof state !== 'object') return [];
+      const draft = typeof state.draft === 'string' ? state.draft : '';
+      const list = Array.isArray(state.occurrences) ? state.occurrences : [];
+      const spans = [];
+      for (const item of list) {
+        if (item === null || typeof item !== 'object') continue;
+        const { offset, length, clipboardText } = item;
+        if (typeof offset !== 'number' || Number.isFinite(offset) === false || offset < 0) continue;
+        if (typeof length !== 'number' || Number.isFinite(length) === false || length <= 0) continue;
+        if (typeof clipboardText !== 'string' || clipboardText === '') continue;
+        if (offset + length > draft.length) continue;
+        if (draft.slice(offset, offset + length) !== clipboardText) continue;
+        const previous = spans[spans.length - 1];
+        if (previous !== undefined && previous.offset + previous.length > offset) continue;
+        spans.push({
+          offset,
+          length,
+          clipboardText,
+          source: item.source,
+          ref: item.ref,
+          label: item.label,
+          ...(item.appearance === undefined ? {} : { appearance: item.appearance }),
+          ...(item.invalid === true ? { invalid: true } : {}),
+        });
+      }
+      return spans;
+    }
+
+    /** `[[1]]`, `[[2]]`, … — what the model sees instead of a chip. */
+    const CHIP_PLACEHOLDER_RE = /\[\[\s*(\d{1,3})\s*\]\]/gu;
+
+    /**
+     * Replace every chip span with its numbered placeholder. Prose keeps its
+     * shape ("比较 [[1]] 和 [[2]] 的差异"), so the model can rewrite it normally.
+     * @param {string} draft
+     * @param {ReturnType<typeof readOccurrences>} occurrences
+     * @returns {{ text: string, spans: ReturnType<typeof readOccurrences> }}
+     */
+    function maskChipSpans(draft, occurrences) {
+      const spans = Array.isArray(occurrences) ? occurrences : [];
+      if (typeof draft !== 'string' || draft === '' || spans.length === 0) return { text: typeof draft === 'string' ? draft : '', spans: [] };
+      let text = '';
+      let cursor = 0;
+      spans.forEach((span, index) => {
+        if (span.offset < cursor) return;
+        text += draft.slice(cursor, span.offset);
+        text += `[[${index + 1}]]`;
+        cursor = span.offset + span.length;
+      });
+      text += draft.slice(cursor);
+      return { text, spans };
+    }
+
+    /**
+     * Turn the rewritten text back into a draft that carries the original chips.
+     * A placeholder the model dropped is appended at the end instead of losing the
+     * attachment. A repeated placeholder becomes plain text, never a second chip:
+     * two chips for one file would expand that file twice on send. A marker that
+     * does not belong to a chip (the user typed it) is left verbatim.
+     * @param {string} rewritten
+     * @param {ReturnType<typeof readOccurrences>} occurrences
+     * @returns {{ text: string, references: object[] } | null}
+     */
+    function restoreChipSpans(rewritten, occurrences) {
+      const spans = Array.isArray(occurrences) ? occurrences : [];
+      if (typeof rewritten !== 'string' || rewritten === '' || spans.length === 0) return null;
+      const used = new Set();
+      const references = [];
+      let text = '';
+      let cursor = 0;
+      const appendChip = (span) => {
+        references.push({
+          source: span.source,
+          ref: span.ref,
+          label: span.label,
+          clipboardText: span.clipboardText,
+          offset: text.length,
+          length: span.clipboardText.length,
+          ...(span.appearance === undefined ? {} : { appearance: span.appearance }),
+          ...(span.invalid === true ? { invalid: true } : {}),
+        });
+        text += span.clipboardText;
+      };
+      /** The same file mentioned twice: keep the words, drop the second chip. */
+      const appendPlainMention = (span) => {
+        const raw = span.clipboardText;
+        text += raw.startsWith('@"') ? raw.slice(2).replace(/"$/u, '') : raw.startsWith('@') ? raw.slice(1) : raw;
+      };
+      CHIP_PLACEHOLDER_RE.lastIndex = 0;
+      let match = CHIP_PLACEHOLDER_RE.exec(rewritten);
+      while (match !== null) {
+        text += rewritten.slice(cursor, match.index);
+        cursor = match.index + match[0].length;
+        const index = Number.parseInt(match[1], 10) - 1;
+        const span = Number.isInteger(index) && index >= 0 && index < spans.length ? spans[index] : null;
+        if (span === null) {
+          text += match[0];
+        } else if (used.has(index)) {
+          appendPlainMention(span);
+        } else {
+          used.add(index);
+          appendChip(span);
+        }
+        match = CHIP_PLACEHOLDER_RE.exec(rewritten);
+      }
+      text += rewritten.slice(cursor);
+      spans.forEach((span, index) => {
+        if (used.has(index)) return;
+        used.add(index);
+        if (text !== '' && /\s$/u.test(text) === false) text += ' ';
+        appendChip(span);
+      });
+      return { text, references };
+    }
+
+    /** Keep only reference entries that can be replayed by the composer. */
+    function normaliseUndoReferences(value) {
+      if (!Array.isArray(value) || value.length === 0) return null;
+      const list = [];
+      for (const item of value) {
+        if (item === null || typeof item !== 'object') return null;
+        if (typeof item.offset !== 'number' || Number.isFinite(item.offset) === false || item.offset < 0) return null;
+        if (typeof item.length !== 'number' || Number.isFinite(item.length) === false || item.length <= 0) return null;
+        if (typeof item.clipboardText !== 'string' || item.clipboardText === '') return null;
+        list.push({
+          source: item.source,
+          ref: item.ref,
+          label: item.label,
+          clipboardText: item.clipboardText,
+          offset: item.offset,
+          length: item.length,
+          ...(item.appearance === undefined ? {} : { appearance: item.appearance }),
+          ...(item.invalid === true ? { invalid: true } : {}),
+        });
+      }
+      return list;
     }
 
     // ── scenario config (custom scenarios + preset overrides, persisted) ───
@@ -994,6 +1149,10 @@ window.__ModuleLoader__.load({
         typeof useInput === 'function'
           ? useInput((state) => (state !== null && typeof state.draft === 'string' ? state.draft : ''))
           : '';
+      const inputOccurrences =
+        typeof useInput === 'function'
+          ? useInput((state) => (state !== null && Array.isArray(state.occurrences) ? state.occurrences : null))
+          : null;
 
       const markerRef = React.useRef(null);
       const buttonRef = React.useRef(null);
@@ -1145,7 +1304,12 @@ window.__ModuleLoader__.load({
       }, []);
 
       const text = typeof draft === 'string' ? draft : '';
-      const empty = text.trim() === '';
+      // Attached files/folders sit in the draft as chips (`@path`). They are not
+      // prose: they are masked out of the rewrite and rebuilt afterwards, so the
+      // model never rewrites a path and the attachments survive the round trip.
+      const chipSpans = readOccurrences({ draft: text, occurrences: inputOccurrences });
+      const maskedText = chipSpans.length === 0 ? text : maskChipSpans(text, chipSpans).text;
+      const empty = maskedText.trim() === '';
       const canWrite = inputActions !== null && inputActions !== undefined && typeof inputActions.setDraft === 'function';
 
       // Styled hover hint (the native `title` tooltip is what looked ugly).
@@ -1187,10 +1351,15 @@ window.__ModuleLoader__.load({
       const run = React.useCallback(async () => {
         if (busyRef.current || empty || !canWrite) return;
         const card = findComposerCard(markerRef.current);
+        const chips = chipSpans;
         // A highlighted range is rewritten on its own; everything else means the
-        // whole draft (same behaviour as before v0.5.2).
-        const selection = readSelection(card, text);
-        const requestText = selection !== null ? selection.text : text;
+        // whole draft (same behaviour as before v0.5.2). With chips attached the
+        // whole draft is rewritten, because a selection and a chip cannot be
+        // mapped onto each other safely.
+        const selection = chips.length === 0 ? readSelection(card, text) : null;
+        const requestText =
+          selection !== null ? selection.text : chips.length === 0 ? text : maskChipSpans(text, chips).text;
+        if (requestText.trim() === '') return;
         const controller = new AbortController();
         abortRef.current = controller;
         busyRef.current = true;
@@ -1237,18 +1406,32 @@ window.__ModuleLoader__.load({
           const beforeDraft = text;
           const afterDraft = data.text.trim();
           let nextDraft = afterDraft;
+          let nextReferences = null;
           let appliedPartial = false;
-          if (selection !== null && beforeDraft.slice(selection.start, selection.end) === selection.text) {
+          if (chips.length > 0) {
+            // Chips came back as `[[n]]` placeholders: rebuild them at their new
+            // offsets (or append the ones the model dropped) instead of losing the
+            // attachments to a plain-text setDraft.
+            const restored = restoreChipSpans(afterDraft, chips);
+            if (restored !== null) {
+              nextDraft = restored.text;
+              nextReferences = restored.references;
+            }
+          } else if (selection !== null && beforeDraft.slice(selection.start, selection.end) === selection.text) {
             nextDraft = beforeDraft.slice(0, selection.start) + afterDraft + beforeDraft.slice(selection.end);
             appliedPartial = true;
           }
-          inputActions.setDraft(nextDraft);
+          inputActions.setDraft(nextReferences === null ? nextDraft : { text: nextDraft, references: nextReferences });
           if (nextDraft.trim() !== beforeDraft.trim()) {
-            const nextStack = pushUndoStack(undoStack, { before: beforeDraft, after: nextDraft });
+            const nextStack = pushUndoStack(undoStack, {
+              before: beforeDraft,
+              after: nextDraft,
+              ...(chips.length === 0 ? {} : { beforeReferences: chips }),
+            });
             setUndoStack(nextStack);
             writeUndoStack(sessionId, nextStack);
           }
-          setResult({ ...data, partial: appliedPartial });
+          setResult({ ...data, partial: appliedPartial, files: chips.length });
           setOpen(true);
         } catch (failure) {
           if (controller.signal.aborted === true) return; // cancelled by the user
@@ -1262,7 +1445,7 @@ window.__ModuleLoader__.load({
           busyRef.current = false;
           setBusy(false);
         }
-      }, [canWrite, config.presets, customs, empty, override, readRoute, sessionId, text, undoStack]);
+      }, [canWrite, chipSpans, config.presets, customs, empty, override, readRoute, sessionId, text, undoStack]);
 
       // Undo is offered only while the draft is untouched since the rewrite, so a
       // click never discards edits the user made afterwards.
@@ -1270,7 +1453,8 @@ window.__ModuleLoader__.load({
       const undo = React.useCallback(() => {
         const entry = topUndoEntry(undoStack, text);
         if (entry === null || !canWrite) return;
-        inputActions.setDraft(entry.before);
+        const references = normaliseUndoReferences(entry.beforeReferences);
+        inputActions.setDraft(references === null ? entry.before : { text: entry.before, references });
         const nextStack = undoStack.slice(0, -1);
         setUndoStack(nextStack);
         writeUndoStack(sessionId, nextStack);
@@ -1764,6 +1948,9 @@ window.__ModuleLoader__.load({
             ),
           ),
           h('div', { className: 'dsh-prompt-opt-hint' }, t('panel.hint')),
+          chipSpans.length > 0
+            ? h('div', { className: 'dsh-prompt-opt-empty-note' }, t('panel.files'))
+            : null,
           result !== null && result.partial === true
             ? h('div', { className: 'dsh-prompt-opt-empty-note' }, t('panel.partial'))
             : null,
@@ -1898,6 +2085,11 @@ window.__ModuleLoader__.load({
         undoStorageKey,
         UNDO_STORAGE_PREFIX,
         locateSelection,
+        readOccurrences,
+        maskChipSpans,
+        restoreChipSpans,
+        normaliseUndoReferences,
+        CHIP_PLACEHOLDER_RE,
         zh,
         en,
       },

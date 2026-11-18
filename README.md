@@ -52,6 +52,7 @@ Codex 里唯一“发送前”的钩子是 `UserPromptSubmit` hook，但它只�
 - 徽标显示模型这次判断出的场景（自动 / 论文 / 评估 / 派活 / 日常 / 英文），点徽标可打开面板、手动钉住下一次要用的场景；
 - **只润色选中片段**：在输入框里选中一段文字再点按钮，只有选中的那一段被改写并替换，其余内容逐字不动；没有选区时改写整段草稿；
 - **撤销**：润色改写输入框后，徽标与按钮之间会出现一个「↶」按钮，点一下就能把草稿恢复成**这次润色之前**的原文；最多可以连续撤销 10 次。一旦你在输入框里手动改过内容（或继续做下一次润色），当前这步的撤销机会就收起，避免误把你自己的编辑覆盖掉。撤销历史按会话保存在本机浏览器（`localStorage` 键前缀 `dsh-prompt-optimizer-button:undo:`），刷新页面或切回该会话后仍然可用。
+- **附件不参与润色**：输入框里用 `@` 附上的文件 / 文件夹是引用 chip（形如 `@data/a.csv`），不是正文。润色时插件先把这些 chip 换成 `[[1]]`、`[[2]]` 占位符再发给模型，模型返回后按占位符把 chip 原样嵌回新文本（位置随语序走；模型漏掉的占位符会把 chip 补在末尾；同一个占位符被重复引用时只保留一个 chip，重复处退化成纯文本路径，避免同一文件在真正发送时被展开两次）。所以文件路径不会被改写，文件内容也从头到尾不进入这次调用——文件内容只在真正发送消息时才由 DSH 展开。有附件时按钮按「只改文字」处理：草稿里没有文字可改时按钮置灰；整段润色（不与选区混用），面板顶部会写明附件不参与。
 
 ## 场景徽标与诊断面板
 
@@ -98,6 +99,7 @@ dsh-prompt-optimizer-button/
 ```
 
 - 浏览器侧注册 `conversation.input.right` 单元格，用 `ReactDOM.createPortal` 把徽标与按钮插到 composer trailing 行的 `standardControls`（模型选择器块）之后；诊断面板再 portal 到 `document.body`，用按钮矩形算固定定位坐标。
+- 输入框里的文件 / 文件夹 chip 在草稿字符串里只是 `@路径` 文本。写回时用 `inputActions.setDraft({ text, references })`（对象形式）而不是纯字符串，composer 会按 `references` 的 `offset` / `length` / `clipboardText` 重建 chip；纯字符串 `setDraft` 会把 chip 冲掉。
 - 宿主侧注册一条同源路由 `POST /prompt-optimizer/rewrite`：
   `{ text, provider, model, reasoningEffort?, scenario? } → { ok: true, text, scenario, diagnosis }`。
   `text` 是改写后的提示词（唯一写回输入框的内容），`scenario` / `diagnosis` 只给面板用。
@@ -140,4 +142,6 @@ dsh-prompt-optimizer-button/
 - 评估场景依赖草稿里出现项目链接 / 名称与采用意图；只丢一个仓库名又没说要干什么时，可能被判成日常提问，钉住「评估」chip 再跑即可。
 - 评估场景对「未联网 / 读不到仓库」的处理是标「未核实」并写成能力缺口，不会替你猜版本号或兼容性；要更可靠的事实，请在会话里直接让 agent 抓取一手材料。
 - 重命名预设但不填额外说明时，只改界面显示名，不改模型行为（内置规则不动）；要改变行为请在「说明/提示词」里追加要求。
+- 附件过滤依赖 composer 输入态里的 `occurrences`（每个 chip 的 `offset` / `length` / `clipboardText`）；DSH 升级若改变该结构，插件会退化为「引用路径当普通文字参与改写」，不会报错，也不会把文件内容发出去。
+- 有附件时不做选区润色（选区与 chip 无法安全对齐），会整段改写文字；要只改一段，先删掉附件或单独把那段复制到新草稿。
 - 英文面板文案已支持（跟随 DSH 语言），但仓库文档目前只有中文 README；Codex 侧是 `skills/` 里的 skill 版，没有 composer 按钮。

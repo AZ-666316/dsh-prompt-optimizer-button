@@ -175,4 +175,64 @@ assert.deepEqual(locateSelection('a x a y a', 'a', 4), { start: 4, end: 5 }, 'ne
 assert.equal(locateSelection('abc', 'zzz', 0), null);
 assert.equal(locateSelection('abc', '   ', 0), null);
 console.log('undo persistence + selection: OK');
+
+// v0.5.3: attached files are chips, not text. They are masked out of the model
+// input, rebuilt at their new offsets, and restored by undo.
+const { readOccurrences, maskChipSpans, restoreChipSpans } = plugin.__test;
+const draftWithFiles = '比较 @data/a.csv 和 @"data/b c.csv" 的差异';
+const firstChip = '@data/a.csv';
+const secondChip = '@"data/b c.csv"';
+const firstOffset = draftWithFiles.indexOf(firstChip);
+const secondOffset = draftWithFiles.indexOf(secondChip);
+const rawOccurrences = [
+  { occurrenceId: 'r1', source: 'reference', ref: '@/data/a.csv', label: 'a.csv', offset: firstOffset, length: firstChip.length, clipboardText: firstChip },
+  { occurrenceId: 'r2', source: 'reference', ref: '@/data/b c.csv', label: 'b c.csv', appearance: 'file', offset: secondOffset, length: secondChip.length, clipboardText: secondChip },
+];
+assert.equal(draftWithFiles.slice(firstOffset, firstOffset + firstChip.length), '@data/a.csv');
+assert.equal(draftWithFiles.slice(secondOffset, secondOffset + secondChip.length), '@"data/b c.csv"');
+assert.equal(firstOffset, 3);
+assert.equal(draftWithFiles.slice(0, firstOffset), '比较 ');
+assert.equal(draftWithFiles.slice(firstOffset + firstChip.length, secondOffset), ' 和 ');
+const spans = readOccurrences({ draft: draftWithFiles, occurrences: rawOccurrences });
+assert.equal(spans.length, 2);
+assert.equal(spans[0].clipboardText, '@data/a.csv');
+assert.equal(spans[0].occurrenceId, undefined, 'occurrence ids are not replayed to the composer');
+assert.deepEqual(readOccurrences({ draft: draftWithFiles, occurrences: [{ offset: 3, length: 12, clipboardText: '@WRONG' }] }), [], 'a span must match the draft');
+assert.deepEqual(readOccurrences({ draft: '', occurrences: rawOccurrences }), [], 'no draft, no spans');
+
+const masked = maskChipSpans(draftWithFiles, spans);
+assert.equal(masked.text, '比较 [[1]] 和 [[2]] 的差异', 'chips become placeholders, prose survives');
+assert.equal(masked.text.includes('a.csv'), false, 'the path never reaches the model');
+
+const restored = restoreChipSpans('比较 [[2]] 和 [[1]] 的差异，逐列核对。', spans);
+assert.equal(restored.text, '比较 @"data/b c.csv" 和 @data/a.csv 的差异，逐列核对。', 'placeholders map back to chips in any order');
+assert.equal(restored.references[0].offset, 3);
+assert.equal(restored.text.slice(3, 3 + restored.references[0].clipboardText.length), restored.references[0].clipboardText);
+assert.equal(restored.references[1].offset, restored.text.indexOf('@data/a.csv'), 'offsets follow the rewritten text');
+assert.equal(restored.references[0].source, 'reference');
+assert.equal(restored.references[0].label, 'b c.csv');
+const dropped = restoreChipSpans('无占位符的结果。', spans);
+assert.equal(dropped.references.length, 2, 'dropped placeholders keep their attachments');
+assert.equal(dropped.text.startsWith('无占位符的结果。'), true);
+assert.equal(dropped.text.includes('@data/a.csv'), true);
+assert.equal(restoreChipSpans('x', []), null);
+assert.equal(maskChipSpans('', []).text, '');
+
+// A repeated placeholder must not become a second chip: one chip per file, or the
+// file would be expanded twice when the message is finally sent.
+const repeated = restoreChipSpans('读取 [[1]]，然后按 [[1]] 的要求改，再对照 [[2]]。', spans);
+assert.equal(repeated.references.length, 2, 'the same file yields one chip');
+assert.equal(repeated.text.includes('读取 @data/a.csv，然后按 data/a.csv 的要求改'), true, 'the repeat stays as plain words');
+assert.equal((repeated.text.match(/@data\/a\.csv/gu) ?? []).length, 1, 'only one chip mention of the first file');
+assert.equal(repeated.references[0].offset, repeated.text.indexOf('@data/a.csv'));
+// A marker that belongs to no chip (typed by the user) is kept verbatim.
+const foreign = restoreChipSpans('保留 [[7]] 这个标记，比较 [[1]]。', spans);
+assert.equal(foreign.text.includes('[[7]]'), true, 'foreign markers are not deleted');
+assert.equal(foreign.references.length, 2);
+
+// Undo entries keep the references so undo restores chips as chips, not paths.
+const historyWithRefs = pushUndoStack([], { before: draftWithFiles, after: restored.text, beforeReferences: spans });
+assert.equal(historyWithRefs[0].beforeReferences.length, 2);
+assert.deepEqual(pushUndoStack([], { before: 'a', after: 'b', beforeReferences: [{ offset: 'x' }] })[0].beforeReferences, undefined, 'invalid references are dropped');
+console.log('file chips excluded from the rewrite: OK');
 console.log('CLIENT BUNDLE SMOKE PASS');

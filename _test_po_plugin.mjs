@@ -127,6 +127,25 @@ assert.equal(highEffort.statusCode, 200);
 assert.equal(lastConfiguredEffort, 'high');
 console.log('reasoningEffort honored:', lastConfiguredEffort);
 
+// v0.5.3: attached files never reach the model as prose — the client masks each
+// chip as `[[n]]`, so the system prompt must tell the model to keep them, and the
+// masked text must pass through untouched.
+assert.equal(typeof lastStreamOptions.system, 'string');
+assert.equal(lastStreamOptions.system.includes('[[1]]'), true, 'placeholder rule is in the system prompt');
+const masked = fakeResponse();
+await handler(
+  fakeRequest('POST', {
+    text: '比较 [[1]] 和 [[2]] 的差异',
+    provider: 'deepseek-account',
+    model: 'deepseek-flash',
+  }),
+  masked,
+);
+assert.equal(masked.statusCode, 200);
+assert.equal(lastStreamOptions.messages[0].content[0].text.includes('[[1]]'), true, 'placeholders pass through to the model');
+assert.equal(lastStreamOptions.messages[0].content[0].text.includes('@'), false, 'no file path is sent as text');
+console.log('attachment placeholders: OK');
+
 // A user-defined scenario carries its own instruction; the host must pass both on.
 const custom = fakeResponse();
 await handler(
