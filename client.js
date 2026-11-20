@@ -64,6 +64,7 @@ window.__ModuleLoader__.load({
       'panel.empty': '输入框是空的，先写一句需求。',
       'panel.partial': '只替换了选中的片段',
       'panel.files': '附加的文件不参与润色：只改写文字，文件引用原样保留。',
+      'panel.truncated': '输出被截断，已保留可用部分。可点「重新润色」再试，或把输入框的思考等级调低。',
       'scenario.auto': '自动',
       'scenario.repo': '评估',
       'scenario.paper': '论文',
@@ -116,6 +117,7 @@ window.__ModuleLoader__.load({
       'panel.empty': 'The composer is empty — write a requirement first.',
       'panel.partial': 'Only the selected text was replaced.',
       'panel.files': 'Attached files are not rewritten: only your text changes, the file references stay.',
+      'panel.truncated': 'The answer was cut off; the usable part was kept. Retry, or lower the thinking level in the composer.',
       'scenario.auto': 'Auto',
       'scenario.repo': 'Evaluate',
       'scenario.paper': 'Paper',
@@ -1953,6 +1955,9 @@ window.__ModuleLoader__.load({
             : null,
           result !== null && result.partial === true
             ? h('div', { className: 'dsh-prompt-opt-empty-note' }, t('panel.partial'))
+            : null,
+          result !== null && result.truncated === true
+            ? h('div', { className: 'dsh-prompt-opt-empty-note' }, t('panel.truncated'))
             : null,
           h('div', { className: 'dsh-prompt-opt-section-label' }, t('panel.scenario')),
           h('div', { className: 'dsh-prompt-opt-chips' }, chips),

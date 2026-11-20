@@ -1,8 +1,8 @@
 {
   "name": "dsh-prompt-optimizer-button",
-  "version": "0.5.3",
+  "version": "0.6.0",
   "type": "module",
-  "description": "Prompt optimizer button between the model selector and send: rewrites the draft in place with one model call, with scenario detection (paper / repo evaluation / agent task / daily / English) and a compact diagnosis panel (POST /prompt-optimizer/rewrite).",
+  "description": "A sparkle button in the DeepSeek Harness composer that rewrites your draft in place with one model call (POST /prompt-optimizer/rewrite).",
   "license": "MIT",
   "author": "Prompt Optimizer Button contributors",
   "repository": {

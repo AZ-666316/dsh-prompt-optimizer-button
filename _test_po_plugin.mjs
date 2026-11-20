@@ -15,7 +15,11 @@ let modelReply = [
 const routes = [];
 let lastStreamOptions = null;
 let lastConfiguredEffort;
+let lastConfiguredMaxTokens;
 let failNext = false;
+// Number of upcoming calls that end with finish=max-tokens and no visible text.
+let truncateAttempts = 0;
+const fakeModel = { reasoning: { efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }, { id: 'max' }] } };
 const ctx = {
   get(name) {
     if (name !== 'llm') return undefined;
@@ -23,9 +27,11 @@ const ctx = {
       async prepareCall(config, signal, configure) {
         if (!config.provider || !config.model) throw new Error('bad route');
         if (signal?.aborted) throw new Error('aborted');
-        lastConfiguredEffort = typeof configure === 'function' ? configure({}).reasoningEffort : undefined;
+        const configured = typeof configure === 'function' ? configure({}, fakeModel) : {};
+        lastConfiguredEffort = configured.reasoningEffort;
+        lastConfiguredMaxTokens = configured.maxTokens;
         return {
-          config: { ...config },
+          config: { ...config, ...configured },
           async *stream(options) {
             if (!options.system || !Array.isArray(options.messages)) throw new Error('bad stream options');
             lastStreamOptions = options;
@@ -35,6 +41,11 @@ const ctx = {
                 type: 'finish',
                 reason: { kind: 'error', failure: { code: 'INVALID_REQUEST', message: '400: {"type":"MissingSessionID"}' } },
               };
+              return;
+            }
+            if (truncateAttempts > 0) {
+              truncateAttempts -= 1;
+              yield { type: 'finish', reason: { kind: 'max-tokens' } };
               return;
             }
             yield { type: 'block-start', index: 0 };
@@ -124,8 +135,61 @@ await handler(
   highEffort,
 );
 assert.equal(highEffort.statusCode, 200);
-assert.equal(lastConfiguredEffort, 'high');
-console.log('reasoningEffort honored:', lastConfiguredEffort);
+// v0.6.0: a one-click rewrite never runs at the chat's deep effort. `high` is
+// clamped to the model's strongest effort at or below `medium`, and the budget
+// follows the clamped effort (not the depth the composer asked for).
+assert.equal(lastConfiguredEffort, 'medium');
+assert.equal(lastConfiguredMaxTokens, 5_000, 'clamped effort gets the medium budget');
+console.log('deep effort clamped:', lastConfiguredEffort, 'maxTokens:', lastConfiguredMaxTokens);
+// A cheap effort is passed through untouched.
+const lowEffort = fakeResponse();
+await handler(
+  fakeRequest('POST', {
+    text: '把这句话改顺一点',
+    provider: 'deepseek-account',
+    model: 'deepseek-flash',
+    reasoningEffort: 'low',
+  }),
+  lowEffort,
+);
+assert.equal(lowEffort.statusCode, 200);
+assert.equal(lastConfiguredEffort, 'low');
+console.log('cheap effort passes through:', lastConfiguredEffort);
+
+// v0.6.0: a deep effort can spend the whole cap on reasoning and end with no text.
+// The host retries once at the model's cheapest effort instead of failing the click.
+truncateAttempts = 1;
+const starved = fakeResponse();
+await handler(
+  fakeRequest('POST', {
+    text: '再给我解释一下 RSI 这个技术',
+    provider: 'deepseek-account',
+    model: 'deepseek-flash',
+    reasoningEffort: 'max',
+  }),
+  starved,
+);
+assert.equal(starved.statusCode, 200, 'truncated-at-max recovers on the cheap effort');
+assert.equal(JSON.parse(starved.body).ok, true);
+assert.equal(lastConfiguredEffort, 'low', 'the retry drops to the cheapest effort');
+assert.equal(lastConfiguredMaxTokens, 4_000, 'the retry uses the base budget');
+console.log('max-effort starvation recovery:', JSON.stringify({ effort: lastConfiguredEffort, maxTokens: lastConfiguredMaxTokens }));
+
+// When even the fallback is truncated the click fails with an actionable message
+// (not a bare "no text"), and the doubled cap was actually tried for `low`.
+truncateAttempts = 2;
+const capped = fakeResponse();
+await handler(
+  fakeRequest('POST', {
+    text: '再给我解释一下 RSI 这个技术',
+    provider: 'deepseek-account',
+    model: 'deepseek-flash',
+  }),
+  capped,
+);
+assert.equal(capped.statusCode, 502);
+assert.equal(capped.body.includes('降低思考等级'), true, 'the error tells the user to lower the effort');
+console.log('capped effort error:', JSON.parse(capped.body).error);
 
 // v0.5.3: attached files never reach the model as prose — the client masks each
 // chip as `[[n]]`, so the system prompt must tell the model to keep them, and the

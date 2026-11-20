@@ -36,8 +36,53 @@ const MAX_TEXT_CHARS = 20_000;
 const MAX_CUSTOM_LABEL = 24;
 const MAX_CUSTOM_INSTRUCTION = 600;
 const MAX_OUTPUT_TOKENS = 4_000;
+/** Hard ceiling for the fallback attempt after a truncated answer. */
+const MAX_OUTPUT_TOKENS_LIMIT = 16_000;
+/**
+ * Reasoning tokens are billed against the same output cap ("a model that still
+ * reasons spends part of maxOutputTokens on it" — dsh-session-title-llm), so a
+ * deeper effort needs a bigger cap or the visible answer never starts.
+ */
+const EFFORT_OUTPUT_TOKENS = { low: 4_000, medium: 5_000, high: 7_000, max: 12_000 };
 /** Rewrite is a editing task, not a reasoning puzzle: low effort is both faster and less likely to pad. */
 const DEFAULT_REASONING_EFFORT = 'low';
+/**
+ * A one-click rewrite should answer in a few seconds. The chat effort the composer
+ * shows ("Max") is for the conversation, not for this editing call: at `max` the
+ * model spends 20-35s thinking and can eat the whole output cap before any text.
+ * Auxiliary calls in DSH pick the cheapest effort for the same reason; this keeps
+ * any effort up to `medium` and never escalates beyond it.
+ */
+const EFFORT_RANK = { minimal: 0, none: 0, low: 1, medium: 2, high: 3, max: 4 };
+const AUX_EFFORT_RANK = 2;
+
+function outputBudgetFor(effort) {
+  return Object.prototype.hasOwnProperty.call(EFFORT_OUTPUT_TOKENS, effort) ? EFFORT_OUTPUT_TOKENS[effort] : MAX_OUTPUT_TOKENS;
+}
+
+function rankOfEffort(effort) {
+  return Object.prototype.hasOwnProperty.call(EFFORT_RANK, effort) ? EFFORT_RANK[effort] : AUX_EFFORT_RANK;
+}
+
+/**
+ * Keep the requested effort when it is cheap, otherwise take the model's strongest
+ * effort that is still at most medium. Returns the requested value when the model
+ * advertises no effort ladder at all.
+ * @param {string} effort
+ * @param {{ reasoning?: { efforts?: { id?: string }[] } } | null} model
+ * @returns {string}
+ */
+function clampEffort(effort, model) {
+  if (typeof effort !== 'string' || effort === '') return effort;
+  if (rankOfEffort(effort) <= AUX_EFFORT_RANK) return effort;
+  const ids = Array.isArray(model?.reasoning?.efforts)
+    ? model.reasoning.efforts.map((item) => item?.id).filter((id) => typeof id === 'string' && id !== '')
+    : [];
+  if (ids.length === 0) return effort;
+  const allowed = ids.filter((id) => rankOfEffort(id) <= AUX_EFFORT_RANK);
+  if (allowed.length === 0) return ids[0];
+  return allowed.sort((left, right) => rankOfEffort(right) - rankOfEffort(left))[0];
+}
 // Stable routing id for the optimization call. Providers that key routing or prompt
 // caching by session (OpenCode requires an `x-opencode-session` header and answers
 // 400 MissingSessionID without it) receive it as transport metadata; it never
@@ -313,6 +358,7 @@ async function rewriteViaLlm({ llm, route, text, signal, scenario, customScenari
   const userText = `${customHint}${scenario === undefined ? text : `${SCENARIO_HINTS[scenario]}\n\n草稿：\n${text}`}`;
   const messages = [{ role: 'user', content: [{ type: 'text', text: userText }] }];
   let output = '';
+  let model = null;
   let finishKind = null;
   let finishFailure = '';
 
@@ -332,32 +378,63 @@ async function rewriteViaLlm({ llm, route, text, signal, scenario, customScenari
       }
     }
   };
-  const configure = (reasoningEffort) => (controls) => ({
-    ...controls,
-    maxTokens: MAX_OUTPUT_TOKENS,
-    ...(reasoningEffort === null ? {} : { reasoningEffort }),
-  });
+  let appliedEffort = null;
+  const configure = (reasoningEffort, maxTokens) => (controls, resolvedModel) => {
+    model = resolvedModel;
+    appliedEffort = reasoningEffort === null ? null : clampEffort(reasoningEffort, resolvedModel);
+    return {
+      ...controls,
+      maxTokens:
+        typeof maxTokens === 'number'
+          ? maxTokens
+          : outputBudgetFor(appliedEffort ?? DEFAULT_REASONING_EFFORT),
+      ...(appliedEffort === null ? {} : { reasoningEffort: appliedEffort }),
+    };
+  };
   // An explicit effort from the composer wins; the low default is only a fallback.
-  const effort =
+  let effort =
     typeof route.reasoningEffort === 'string' && route.reasoningEffort.trim() !== ''
       ? route.reasoningEffort.trim()
       : DEFAULT_REASONING_EFFORT;
-  const prepare = () => llm.prepareCall({ provider: route.provider, model: route.model }, signal, configure(effort));
+  const prepare = (reasoningEffort, maxTokens) =>
+    llm.prepareCall({ provider: route.provider, model: route.model }, signal, configure(reasoningEffort, maxTokens));
+  const reset = () => {
+    output = '';
+    finishKind = null;
+    finishFailure = '';
+  };
 
   try {
-    await consume(await prepare());
+    await consume(await prepare(effort));
   } catch (error) {
     const message = String(error?.message ?? error);
     // A model that does not accept the effort id still has to work: retry once without it.
     if (signal.aborted || !/reasoning|effort/i.test(message)) throw error;
-    output = '';
-    finishKind = null;
-    finishFailure = '';
-    await consume(await llm.prepareCall({ provider: route.provider, model: route.model }, signal, configure(null)));
+    reset();
+    await consume(await prepare(null));
+  }
+
+  // A deep effort can spend the whole cap on reasoning before a single visible token
+  // (DeepSeek at `max` does exactly that at 4000 tokens: finish=max-tokens, no text).
+  // Retry once at the model's cheapest effort, then once with a doubled cap.
+  const hasPromptSection = (text) => /(^|\n)\s*PROMPT:\s*\n[\s\S]*\S/.test(text);
+  if (!signal.aborted && finishKind === 'max-tokens' && hasPromptSection(output.trim()) === false) {
+    const cheapest = model?.reasoning?.efforts?.[0]?.id;
+    reset();
+    if (typeof cheapest === 'string' && cheapest !== '' && cheapest !== appliedEffort) {
+      await consume(await prepare(cheapest));
+    } else {
+      const budget = outputBudgetFor(appliedEffort ?? DEFAULT_REASONING_EFFORT);
+      await consume(await prepare(appliedEffort, Math.min(budget * 2, MAX_OUTPUT_TOKENS_LIMIT)));
+    }
   }
 
   const trimmed = output.trim();
   if (trimmed === '') {
+    // Reasoning at a deep effort can eat the whole cap before any visible token.
+    if (finishKind === 'max-tokens') {
+      throw new Error('输出被截断（达到 max tokens），请缩短草稿、降低思考等级或重试');
+    }
     // Read the terminal reason instead of reporting a bare "no text": a provider
     // that rejects the call (e.g. 400 MissingSessionID) otherwise looks like an
     // empty completion.
@@ -367,12 +444,11 @@ async function rewriteViaLlm({ llm, route, text, signal, scenario, customScenari
   if (finishKind !== null && finishKind !== 'stop') {
     if (finishKind === 'max-tokens') {
       // The prompt section is usually complete even when the tail was cut: keep it rather than failing.
-      const hasPromptSection = /(^|\n)\s*PROMPT:\s*\n[\s\S]*\S/.test(trimmed);
-      if (hasPromptSection) {
+      if (hasPromptSection(trimmed)) {
         const partial = parseModelAnswer(trimmed, scenario);
         if (partial.prompt) return { ...partial, truncated: true };
       }
-      throw new Error('输出被截断（达到 max tokens），请缩短草稿或重试');
+      throw new Error('输出被截断（达到 max tokens），请缩短草稿、降低思考等级或重试');
     }
     throw new Error(
       finishFailure === ''
