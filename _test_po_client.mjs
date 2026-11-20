@@ -235,4 +235,21 @@ const historyWithRefs = pushUndoStack([], { before: draftWithFiles, after: resto
 assert.equal(historyWithRefs[0].beforeReferences.length, 2);
 assert.deepEqual(pushUndoStack([], { before: 'a', after: 'b', beforeReferences: [{ offset: 'x' }] })[0].beforeReferences, undefined, 'invalid references are dropped');
 console.log('file chips excluded from the rewrite: OK');
+
+// v0.6.1: the rewrite always runs on the fixed fast route, not on whatever the
+// composer happens to have selected (a token-plan provider can be slow, and a
+// deep composer effort burns the output cap before writing anything).
+assert.deepEqual(plugin.__test.DEFAULT_REWRITE_ROUTE, {
+  provider: 'deepseek-account',
+  model: 'deepseek-flash',
+  reasoningEffort: 'low',
+});
+// Only "this route does not exist here" is worth retrying on the composer route.
+assert.equal(plugin.__test.isRouteFailure(404, ''), true, '404 means no such route');
+assert.equal(plugin.__test.isRouteFailure(502, 'unknown provider deepseek-account'), true);
+assert.equal(plugin.__test.isRouteFailure(502, 'provider "deepseek-account" is not registered'), true);
+assert.equal(plugin.__test.isRouteFailure(400, 'provider and model are required (pick a model in the composer)'), false);
+assert.equal(plugin.__test.isRouteFailure(502, 'model returned no text [finish=max-tokens]'), false, 'a model failure is not a route failure');
+assert.equal(plugin.__test.isRouteFailure(502, '输出被截断（达到 max tokens）'), false);
+console.log('default rewrite route:', JSON.stringify(plugin.__test.DEFAULT_REWRITE_ROUTE));
 console.log('CLIENT BUNDLE SMOKE PASS');

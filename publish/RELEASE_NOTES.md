@@ -1,3 +1,25 @@
+# v0.6.1 — 润色默认走固定快路由（deepseek-account / deepseek-flash + low）
+
+0.6.0 解决了「max 思考吃光输出预算」，0.6.1 把默认路由也钉死：一次点击的润色不再跟着 composer 当前选的模型跑。
+
+## 变更
+
+- **默认路由固定**：每次润色都用 `deepseek-account` / `deepseek-flash`，思考等级 `low`。理由：润色是内部辅助调用，快、稳、便宜优先；composer 选 token-plan provider 或 `Max` 时，单次可能等 10–35 秒，深思考还会和正文抢输出上限（就是 0.6.0 修的那个「输出被截断」）。
+- **自动回退**：只当这个 provider/model 在你账号里不存在（404 / unknown provider / not registered 之类）时，才退回 composer 当前选的模型跑一次；模型自身失败（截断、空输出、超时）不会触发换路由重试。
+- **面板显示实际路由**：结果面板提示行下方显示「润色模型：provider/model · effort」，方便确认这次到底用了谁。
+
+## 说明
+
+- 想改默认（例如换成本地 ollama）：改 `client.js` 里的 `DEFAULT_REWRITE_ROUTE` 常量，宿主侧只透传 route，不校验。
+- 回退路径仍保留 0.6.0 的思考等级封顶（≤ medium）与截断自动重试。
+
+## 验证
+
+- 离线 harness：断言 `DEFAULT_REWRITE_ROUTE` 三个字段、`isRouteFailure` 对 404 / unknown provider / not registered 返回 true，对 `model returned no text`、`provider and model are required`、中文截断错误返回 false；`CLIENT BUNDLE SMOKE PASS`。
+- 本地重载后直连 `POST /prompt-optimizer/rewrite`（deepseek-account/deepseek-flash/low）冒烟 200。
+
+---
+
 # v0.6.0 — 修好「输出被截断」：思考等级封顶 + 截断自动重试
 
 0.5.3 之后的稳定性修复：composer 选了 `Max` 思考等级时，点润色会失败并提示「输出被截断（达到 max tokens）」。

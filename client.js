@@ -31,6 +31,18 @@ window.__ModuleLoader__.load({
 
     const NS = 'dsh-prompt-optimizer-button';
     const REWRITE_ROUTE = 'prompt-optimizer/rewrite';
+    /**
+     * The rewrite is an internal, cheap call: a fast route that is always available
+     * beats whatever the composer happens to have selected (a token-plan provider
+     * can be slow, and a `Max` thinking level burns the whole output cap before it
+     * writes anything). The composer route is only a fallback for accounts where
+     * this default route does not exist.
+     */
+    const DEFAULT_REWRITE_ROUTE = {
+      provider: 'deepseek-account',
+      model: 'deepseek-flash',
+      reasoningEffort: 'low',
+    };
     const SCENARIOS = ['auto', 'repo', 'paper', 'agent', 'daily', 'english'];
     const PANEL_WIDTH = 324;
     const PANEL_MARGIN = 12;
@@ -54,6 +66,7 @@ window.__ModuleLoader__.load({
       'panel.close': '关闭',
       'panel.scenario': '场景',
       'panel.hint': '点图标改写草稿，结果直接写回输入框，不会自动发送。',
+      'panel.model': '润色模型：',
       'panel.diagnosis': '诊断',
       'panel.taskType': '任务类型',
       'panel.decision': '支撑决策',
@@ -107,6 +120,7 @@ window.__ModuleLoader__.load({
       'panel.close': 'Close',
       'panel.scenario': 'Scenario',
       'panel.hint': 'Click the icon to rewrite the draft; the result replaces it and is never sent.',
+      'panel.model': 'Rewriter:',
       'panel.diagnosis': 'Diagnosis',
       'panel.taskType': 'Task',
       'panel.decision': 'Decision',
@@ -351,6 +365,12 @@ window.__ModuleLoader__.load({
         margin: 0 0 10px;
         color: rgba(244, 244, 245, 0.62);
         font-size: 11.5px;
+      }
+      .dsh-prompt-opt-model {
+        margin: -4px 0 10px;
+        color: rgba(244, 244, 245, 0.42);
+        font-size: 10.5px;
+        font-variant-numeric: tabular-nums;
       }
       .dsh-prompt-opt-section-label {
         margin: 10px 0 5px;
@@ -764,6 +784,50 @@ window.__ModuleLoader__.load({
       } catch {
         return undefined;
       }
+    }
+
+    /**
+     * Whether a failed rewrite means "this route does not exist here" rather than
+     * "the model call failed". Only the former is worth retrying on another route.
+     * @param {number} status
+     * @param {string} message
+     */
+    function isRouteFailure(status, message) {
+      if (status === 404) return true;
+      const text = String(message ?? '');
+      if (text === '' || /provider and model are required/i.test(text)) return false;
+      // Only "this provider/model does not exist here" qualifies. A failed model
+      // call (truncated answer, empty completion, timeout) must not trigger a second
+      // request on another route.
+      return /no such (?:provider|model)|unknown (?:provider|model)|(?:provider|model)[^\n]{0,40}(?:not found|not registered|not available|unsupported|does not exist)/i.test(
+        text,
+      );
+    }
+
+    /**
+     * POST one rewrite request and normalise the outcome.
+     * @param {object} payload
+     * @param {AbortSignal} signal
+     * @returns {Promise<{ ok: true, data: object } | { ok: false, status: number, error: string }>}
+     */
+    async function requestRewrite(payload, signal) {
+      const response = await fetch(REWRITE_ROUTE, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal,
+      });
+      let data = null;
+      try {
+        data = await response.json();
+      } catch {
+        data = null;
+      }
+      if (data !== null && data.ok === true && typeof data.text === 'string' && data.text.trim() !== '') {
+        return { ok: true, data };
+      }
+      const error = data !== null && typeof data.error === 'string' ? data.error : `HTTP ${response.status}`;
+      return { ok: false, status: response.status, error };
     }
 
     /** Fixed-position coordinates for the popover, anchored above/below a rect. */
@@ -1368,13 +1432,8 @@ window.__ModuleLoader__.load({
         setBusy(true);
         setError('');
         try {
-          const route = typeof readRoute === 'function' ? readRoute() : undefined;
-          const payload = {
-            text: requestText,
-            provider: route?.provider,
-            model: route?.model,
-            reasoningEffort: route?.reasoningEffort,
-          };
+          const composerRoute = typeof readRoute === 'function' ? readRoute() : undefined;
+          const payload = { text: requestText, ...DEFAULT_REWRITE_ROUTE };
           if (override !== 'auto') {
             const custom = customs.find((item) => item.id === override) ?? null;
             if (custom !== null) {
@@ -1389,22 +1448,35 @@ window.__ModuleLoader__.load({
               }
             }
           }
-          const response = await fetch(REWRITE_ROUTE, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(payload),
-            signal: controller.signal,
-          });
-          let data = null;
-          try {
-            data = await response.json();
-          } catch {
-            data = null;
+          // The default route is fast and always on; the composer route is only for
+          // accounts that do not have it (a token-plan provider can be slow, and a
+          // deep composer effort burns the output cap before writing anything).
+          let usedRoute = DEFAULT_REWRITE_ROUTE;
+          let attempt = await requestRewrite(payload, controller.signal);
+          if (attempt.ok === false && isRouteFailure(attempt.status, attempt.error)) {
+            const differsFromFallback =
+              composerRoute !== undefined &&
+              typeof composerRoute.provider === 'string' &&
+              typeof composerRoute.model === 'string' &&
+              (composerRoute.provider !== DEFAULT_REWRITE_ROUTE.provider ||
+                composerRoute.model !== DEFAULT_REWRITE_ROUTE.model);
+            if (differsFromFallback) {
+              usedRoute = composerRoute;
+              attempt = await requestRewrite(
+                {
+                  ...payload,
+                  provider: composerRoute.provider,
+                  model: composerRoute.model,
+                  ...(typeof composerRoute.reasoningEffort === 'string' && composerRoute.reasoningEffort !== ''
+                    ? { reasoningEffort: composerRoute.reasoningEffort }
+                    : {}),
+                },
+                controller.signal,
+              );
+            }
           }
-          if (data === null || data.ok !== true || typeof data.text !== 'string' || data.text.trim() === '') {
-            const reason = data !== null && typeof data.error === 'string' ? data.error : `HTTP ${response.status}`;
-            throw new Error(reason);
-          }
+          if (attempt.ok === false) throw new Error(attempt.error);
+          const data = attempt.data;
           const beforeDraft = text;
           const afterDraft = data.text.trim();
           let nextDraft = afterDraft;
@@ -1433,7 +1505,13 @@ window.__ModuleLoader__.load({
             setUndoStack(nextStack);
             writeUndoStack(sessionId, nextStack);
           }
-          setResult({ ...data, partial: appliedPartial, files: chips.length });
+          setResult({
+            ...data,
+            partial: appliedPartial,
+            files: chips.length,
+            model: `${usedRoute.provider}/${usedRoute.model}`,
+            effort: usedRoute.reasoningEffort,
+          });
           setOpen(true);
         } catch (failure) {
           if (controller.signal.aborted === true) return; // cancelled by the user
@@ -1950,6 +2028,15 @@ window.__ModuleLoader__.load({
             ),
           ),
           h('div', { className: 'dsh-prompt-opt-hint' }, t('panel.hint')),
+          result !== null && typeof result.model === 'string'
+            ? h(
+                'div',
+                { className: 'dsh-prompt-opt-model' },
+                `${t('panel.model')} ${result.model}${
+                  typeof result.effort === 'string' && result.effort !== '' ? ` · ${result.effort}` : ''
+                }`,
+              )
+            : null,
           chipSpans.length > 0
             ? h('div', { className: 'dsh-prompt-opt-empty-note' }, t('panel.files'))
             : null,
@@ -2095,6 +2182,8 @@ window.__ModuleLoader__.load({
         restoreChipSpans,
         normaliseUndoReferences,
         CHIP_PLACEHOLDER_RE,
+        DEFAULT_REWRITE_ROUTE,
+        isRouteFailure,
         zh,
         en,
       },

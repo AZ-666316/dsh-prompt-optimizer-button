@@ -1,6 +1,6 @@
 {
   "name": "dsh-prompt-optimizer-button",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "type": "module",
   "description": "A sparkle button in the DeepSeek Harness composer that rewrites your draft in place with one model call (POST /prompt-optimizer/rewrite).",
   "license": "MIT",
