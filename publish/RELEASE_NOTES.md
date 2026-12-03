@@ -1,3 +1,25 @@
+# v0.7.0 — 回退功能并入同一个插件（只装一个就能用两个功能）
+
+0.7.0 把「消息回退（撤销）」合并进 `dsh-prompt-optimizer-button`：不再需要单独安装 `dsh-message-rollback`。
+
+## 新增
+
+- 自己发的消息悬停出现 ↺：一次确认后，同一条会话内折叠这条消息及其后的内容（宿主 `surfaceOp: 'replace'`，append-only），模型上下文也回到撤销点。
+- 默认勾选「还原文件更改」：按该轮 `workspaceChanges.diff` 的反向 hunk 还原文件（新增的删除、修改的恢复），内容对不上就跳过。
+- 撤销后消息原文回到输入框，可直接改完重发。
+- 宿主侧新增 `POST /message-rollback/{rewind,ranges,report}` 三条路由；`ranges` 供页面刷新后复原隐藏状态。
+
+## 说明
+
+- 合并方式：`index.js` 通过 `rollback-host.js` 挂载回退半边；`client.js` 里两个功能各一个 IIFE，导出服务取并集。
+- 回退只在当前宿主进程内可还原文件；宿主重启后只折叠对话、不还原文件。
+
+## 验证
+
+- `node --check` 三个文件；`_test_po_client.mjs` / `_test_po_plugin.mjs` / `_test_rollback_client.mjs` / `_test_rollback_host.mjs` 全过。
+- `npm` 安装与页面实测待发布后补记。
+
+---
 # v0.6.1 — 润色默认走固定快路由（deepseek-account / deepseek-flash + low）
 
 0.6.0 解决了「max 思考吃光输出预算」，0.6.1 把默认路由也钉死：一次点击的润色不再跟着 composer 当前选的模型跑。

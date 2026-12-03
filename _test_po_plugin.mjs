@@ -101,12 +101,19 @@ function fakeRequest(method, payload) {
 }
 
 apply(ctx);
-assert.equal(routes.length, 1);
-assert.equal(routes[0].kind, 'exact');
-assert.equal(routes[0].path, REWRITE_ROUTE);
-console.log('route registered:', routes[0].kind, routes[0].path);
+// v0.7.0 mounts the rollback half in the same plugin: the rewrite route plus
+// /message-rollback/{report,rewind,ranges}.
+const routePaths = routes.map((route) => route.path);
+console.log('routes:', routePaths.join(', '));
+for (const path of ['/prompt-optimizer/rewrite', '/message-rollback/report', '/message-rollback/rewind', '/message-rollback/ranges']) {
+  assert.ok(routePaths.includes(path), `missing route ${path}`);
+}
 
-const handler = routes[0].handler;
+const rewriteRoute = routes.find((route) => route.path === REWRITE_ROUTE);
+assert.equal(rewriteRoute.kind, 'exact');
+console.log('route registered:', rewriteRoute.kind, rewriteRoute.path);
+
+const handler = rewriteRoute.handler;
 
 const ok = fakeResponse();
 await handler(fakeRequest('POST', { text: 'SBRT 20Gy 组 NE 下降说明神经毁损', provider: 'deepseek-account', model: 'deepseek-flash' }), ok);

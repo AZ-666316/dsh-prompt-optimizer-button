@@ -9,16 +9,45 @@ import { readFileSync } from 'node:fs';
 const source = readFileSync('client.js', 'utf8');
 
 let definition = null;
-globalThis.window = { __ModuleLoader__: { load(value) { definition = value; } } };
+globalThis.window = {
+  __ModuleLoader__: { load(value) { definition = value; } },
+  addEventListener() {},
+  removeEventListener() {},
+  setTimeout: globalThis.setTimeout,
+  requestAnimationFrame: (run) => globalThis.setTimeout(run, 0),
+};
+const fakeElement = () => ({
+  textContent: '',
+  hidden: false,
+  style: {},
+  dataset: {},
+  classList: { add() {}, remove() {}, contains: () => false },
+  setAttribute() {},
+  getAttribute: () => null,
+  appendChild() {},
+  insertBefore() {},
+  removeChild() {},
+  remove() {},
+  addEventListener() {},
+  removeEventListener() {},
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  focus() {},
+  closest: () => null,
+});
 globalThis.document = {
   head: { appendChild() {}, append() {} },
-  body: {},
+  body: fakeElement(),
   createElement() {
-    return { textContent: '', dataset: {}, setAttribute() {}, appendChild() {}, removeChild() {} };
+    return fakeElement();
+  },
+  createElementNS() {
+    return fakeElement();
   },
   addEventListener() {},
   removeEventListener() {},
   querySelector: () => null,
+  querySelectorAll: () => [],
 };
 try {
   Object.defineProperty(globalThis, 'navigator', { value: { language: 'zh-CN', languages: ['zh-CN'] }, configurable: true });
@@ -54,7 +83,12 @@ const requireStub = (id) => {
 };
 
 const plugin = definition.factory(requireStub);
-assert.deepEqual(plugin.inject, ['slots', 'locale', 'modelDirectories']);
+// v0.7.0 merges the rollback half into the same bundle, so the declared
+// services are the union of both halves.
+assert.deepEqual(
+  [...plugin.inject].sort(),
+  ['conversation', 'locale', 'modelDirectories', 'sessions', 'slots', 'uiConversation'],
+);
 assert.equal(typeof plugin.apply, 'function');
 assert.equal(typeof plugin.__test.computePanelPlacement, 'function');
 

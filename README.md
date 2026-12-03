@@ -12,6 +12,16 @@
 
 录屏约 8 秒：输入草稿 → 点星星 → 面板弹出（场景 + 三条自检）→ 改写结果直接替换回输入框。
 
+## 撤销自己发的消息（↺）
+
+把鼠标移到**自己发送的消息**上，复制图标右边会出现一个 ↺。点它、确认一次即可撤销：
+
+- **不新开会话**：仍然留在同一条会话里；被撤销的那条消息及其后面的内容不再显示，模型上下文也回到撤销点（宿主用 `session.append(..., { surfaceOp: { op: 'replace', startSeq, endSeq }, sourceEventSeqs })` 把之后的 surface 事件折叠掉，append-only，原始日志不删）。
+- **还原文件更改**（默认勾选）：把这轮改过的文件改回去——新增的文件删除、修改的文件恢复。实现是拿 `ctx.workspaceChanges.diff()` 的 hunk 反向应用，内容对不上就跳过，绝不硬写。
+- **原文回输入框**：撤销后这条消息的原文出现在 composer 里，可以直接改完重发。
+
+服务端三条路由：`POST /message-rollback/rewind`（折叠 + 还原文件）、`POST /message-rollback/ranges`（该会话已折叠的区间，供页面刷新后复原隐藏）、`POST /message-rollback/report`（诊断上报，写 `.rollback-diagnostics.log`）。
+
 ## Codex / 其他 agent 用法（skill）
 
 Codex 的输入框没有插件接口，做不到在 composer 里加按钮；但可以用 **skill** 版：`skills/prompt-optimizer/SKILL.md`，规则与宿主侧一致（判场景 + 三自检 + 四问 + 长度红线 + 固定输出格式）。
@@ -89,8 +99,9 @@ Codex 里唯一“发送前”的钩子是 `UserPromptSubmit` hook，但它只�
 dsh-prompt-optimizer-button/
 ├─ package.json        # dsh.bundle.patch + dsh.client
 ├─ cordis.patch.yml    # 往 profile 组合里插入 host 行
-├─ index.js            # 宿主侧：POST /prompt-optimizer/rewrite（ctx.llm 一次调用）
-├─ client.js           # 浏览器侧：__ModuleLoader__ bundle，按钮 + portal 定位 + fetch
+├─ index.js            # 宿主侧入口：提示词改写路由（ctx.llm 一次调用）+ 挂载撤销半边
+├─ rollback-host.js    # 宿主侧撤销半边：/message-rollback/{rewind,ranges,report}
+├─ client.js           # 浏览器侧：__ModuleLoader__ bundle，星星按钮 + 撤销按钮 + 面板/弹窗
 ├─ assets/             # 图标与截图
 ├─ docs/               # 场景策略文档（不进 npm 包）
 ├─ skills/prompt-optimizer/SKILL.md  # Codex / 其他 agent 的 skill 版
@@ -146,3 +157,8 @@ dsh-prompt-optimizer-button/
 - 附件过滤依赖 composer 输入态里的 `occurrences`（每个 chip 的 `offset` / `length` / `clipboardText`）；DSH 升级若改变该结构，插件会退化为「引用路径当普通文字参与改写」，不会报错，也不会把文件内容发出去。
 - 有附件时不做选区润色（选区与 chip 无法安全对齐），会整段改写文字；要只改一段，先删掉附件或单独把那段复制到新草稿。
 - 英文面板文案已支持（跟随 DSH 语言），但仓库文档目前只有中文 README；Codex 侧是 `skills/` 里的 skill 版，没有 composer 按钮。
+- 撤销**不可跨重启还原文件**：文件改动摘要只活在宿主进程内存里（`workspaceChanges.summary` 在会话释放或宿主重启后拿不到），此时只折叠对话、不还原文件。
+- 撤销依赖 DSH 的 surface 替换（`surfaceOp: 'replace'` + `sourceEventSeqs`）。DSH 升级若改动该校验或 `session.surface.nodes` 结构，撤销会失败并在弹窗里报错（不会写坏会话）。
+- 「隐藏谁」由 `/message-rollback/ranges` 返回的 seq 区间决定，客户端用 `[data-chat-node-key]` 注入按钮与隐藏，属于非公开客户端结构；结构变化后退化为「按钮消失」而不是隐藏错消息。
+- 只处理普通用户消息（`conversation.chat.user.before` 命中的 user/steering 行）；第一条消息没有可回退的边界，按钮为灰。
+- 撤销的运行中回合会先 `session.cancel()` 再折叠；若上游取消太慢，宿主最多等 6 秒仍未闭合就直接返回 409，让你稍后重试。

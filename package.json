@@ -1,8 +1,8 @@
 {
   "name": "dsh-prompt-optimizer-button",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "type": "module",
-  "description": "A sparkle button in the DeepSeek Harness composer that rewrites your draft in place with one model call (POST /prompt-optimizer/rewrite).",
+  "description": "A sparkle button that rewrites your composer draft in place (POST /prompt-optimizer/rewrite), plus a rewind button on your own messages that rolls the conversation back in place, restores that turn's file changes and puts the text back into the composer.",
   "license": "MIT",
   "author": "Prompt Optimizer Button contributors",
   "repository": {
@@ -23,7 +23,10 @@
     "prompt-optimizer",
     "composer",
     "scenario",
-    "repo-evaluation"
+    "repo-evaluation",
+    "rewind",
+    "rollback",
+    "undo"
   ],
   "exports": {
     ".": "./index.js",
@@ -32,6 +35,7 @@
   },
   "files": [
     "index.js",
+    "rollback-host.js",
     "client.js",
     "cordis.patch.yml",
     "README.md",
@@ -52,6 +56,7 @@
       "immediately": true,
       "inject": [
         "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-api-session-controller",
         "@deepseek-ai/dsh-client-ui-conversation"
       ]
     }

@@ -1,3 +1,5 @@
+import { apply as applyMessageRollback, inject as messageRollbackInject } from './rollback-host.js';
+
 /* eslint-disable */
 /**
  * dsh-prompt-optimizer-button — host half.
@@ -29,7 +31,7 @@ export const ROUTE_PREFIX = '/prompt-optimizer';
 export const REWRITE_ROUTE = `${ROUTE_PREFIX}/rewrite`;
 
 /** Nothing is required at activation time. */
-export const inject = [];
+export const inject = [...messageRollbackInject];
 
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_TEXT_CHARS = 20_000;
@@ -464,6 +466,9 @@ async function rewriteViaLlm({ llm, route, text, signal, scenario, customScenari
  * @param {import('@deepseek-ai/cordis').Context} ctx
  */
 export function apply(ctx) {
+  // The message-rollback half registers its own exact routes.
+  applyMessageRollback(ctx);
+
   /**
    * One HTTP handler: validate, call the model, answer JSON.
    * @param {import('node:http').IncomingMessage} request

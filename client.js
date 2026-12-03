@@ -1,30 +1,22 @@
 /* eslint-disable */
 /**
- * dsh-prompt-optimizer-button — browser half (v0.4).
+ * dsh-prompt-optimizer-button — browser half (v0.7).
  *
- * Adds one sparkle button plus a scenario badge between the model selector and
- * the send button of the composer. Clicking the icon sends the current draft to
- * the host half (`POST /prompt-optimizer/rewrite`), which runs ONE model call
- * and answers `{ ok, text, scenario, diagnosis }`:
+ * Two independent features share one bundle so the profile only mounts one
+ * plugin:
  *
- * - `text`       → written back into the draft (the rewritten prompt);
- * - `scenario`   → which rule set the model judged (paper / repo / agent / daily / english);
- * - `diagnosis`  → task type, the decision the prompt supports, and the three
- *                  self-checks, shown in a small popover instead of the draft.
+ * 1. Prompt optimizer  — sparkle button between the model selector and send.
+ * 2. Message rollback  — ↺ next to the copy icon of your own message.
  *
- * The badge next to the icon shows the detected scenario and opens the popover;
- * inside it the scenario can be pinned manually (auto / paper / repo / agent /
- * daily / english) before the next rewrite.
- *
- * Why a portal: the composer exposes `conversation.input.right` (before the model
- * selector) and `conversation.input.activity` (single-occupant microphone).
- * Neither sits between the model selector and the send button, so we register a
- * cell in `conversation.input.right` and portal the controls into the composer's
- * trailing row, right after `.standardControls` and before activity/stop/send.
+ * Each half is wrapped in its own IIFE; the module only re-exports the union of
+ * their services, applies both halves, and merges their test hooks.
  */
 window.__ModuleLoader__.load({
   id: 'dsh-prompt-optimizer-button',
   factory(require) {
+    // ── half 1: prompt optimizer ───────────────────────────────────────────
+    const promptHalf = (function () {
+
     const React = require('react');
     const ReactDOM = require('react-dom');
     const h = React.createElement;
@@ -2205,5 +2197,920 @@ window.__ModuleLoader__.load({
         );
       },
     };
+    })()
+
+    // ── half 2: message rollback ───────────────────────────────────────────
+    const rollbackHalf = (function () {
+
+    const NS = 'dsh-message-rollback'
+    const DIAGNOSTICS_ROUTE = 'message-rollback/report'
+    const REWIND_ROUTE = 'message-rollback/rewind'
+    const RANGES_ROUTE = 'message-rollback/ranges'
+
+    /**
+     * Temporary bring-up diagnostics: the host half appends every report to
+     * `.rollback-diagnostics.log` in the workspace, so a missing button can be
+     * diagnosed without devtools. Remove once the button is confirmed.
+     */
+    function report(phase, details) {
+      try {
+        const body = JSON.stringify({ phase, at: new Date().toISOString(), details: details ?? {} })
+        void fetch(DIAGNOSTICS_ROUTE, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body,
+        }).catch(() => {})
+      } catch (error) {
+        /* diagnostics must never break the plugin */
+      }
+    }
+
+    report('boot', {
+      moduleLoader: typeof window === 'object' && typeof window.__ModuleLoader__ === 'object',
+    })
+
+    // ── dictionaries ────────────────────────────────────────────────────────
+
+    const zh = {
+      'action.label': '回退到这条消息之前',
+      'action.hint': '回退到发送前并重新编辑',
+      'action.runningHint': '停止回复并回退到发送前',
+      'action.disabled': '这是第一条消息，没有可回退的位置',
+      'dialog.title': '确认撤销',
+      'dialog.body': '本次撤销不会改动任何代码。',
+      'dialog.filesLabel': '还原文件更改',
+      'dialog.confirm': '确认',
+      'dialog.cancel': '取消',
+      'dialog.busy': '正在撤销…',
+      'dialog.failed': '撤销失败',
+      'error.unavailable': '当前会话不支持回退',
+      'error.noSession': '找不到这个会话',
+    }
+
+    const en = {
+      'action.label': 'Roll back to before this message',
+      'action.hint': 'Roll back to before sending and edit it again',
+      'action.runningHint': 'Stop the reply and roll back to before sending',
+      'action.disabled': 'This is the first message; there is nothing to roll back to',
+      'dialog.title': 'Confirm undo',
+      'dialog.body': 'This undo action will not make any code changes.',
+      'dialog.filesLabel': 'Restore file changes',
+      'dialog.confirm': 'Confirm',
+      'dialog.cancel': 'Cancel',
+      'dialog.busy': 'Undoing…',
+      'dialog.failed': 'Undo failed',
+      'error.unavailable': 'This session does not support rollback',
+      'error.noSession': 'This session could not be found',
+    }
+
+    function detectDictionary() {
+      const language =
+        typeof navigator === 'object' && navigator !== null && typeof navigator.language === 'string'
+          ? navigator.language.toLowerCase()
+          : ''
+      return language.startsWith('zh') ? zh : en
+    }
+
+    // ── styles ──────────────────────────────────────────────────────────────
+
+    const CSS = `
+.dsh-rb-btn{display:inline-flex;align-items:center;justify-content:center;width:calc(28px + var(--dsh-content-font-delta,0px));height:calc(28px + var(--dsh-content-font-delta,0px));padding:0;border:0;border-radius:var(--dsw-radius-sm,6px);background:transparent;color:var(--dsw-alias-label-tertiary,#8a8f98);cursor:pointer;box-sizing:border-box;flex:none;vertical-align:middle;transition:background .12s ease,color .12s ease}
+/* Rolled-back chat nodes stay hidden even when React re-renders them. */
+.dsh-rb-hidden,[data-rollback-hidden="true"]{display:none !important}
+.dsh-rb-btn:hover{background:rgba(128,128,128,.16);color:var(--dsw-alias-label-secondary,#c8ccd2)}
+.dsh-rb-btn:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#3b82f6);outline-offset:1px}
+.dsh-rb-btn[data-disabled="true"]{opacity:.35;cursor:default}
+.dsh-rb-btn[data-disabled="true"]:hover{background:transparent}
+.dsh-rb-overlay{position:fixed;inset:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;padding:24px;background:rgba(0,0,0,.42)}
+.dsh-rb-overlay[hidden]{display:none}
+.dsh-rb-panel{width:min(430px,100%);box-sizing:border-box;padding:16px 18px 14px;border-radius:12px;background:color-mix(in srgb,Canvas 96%,transparent);color:CanvasText;box-shadow:0 18px 48px rgba(0,0,0,.32);display:flex;flex-direction:column;gap:10px;font-size:13px;line-height:1.6}
+.dsh-rb-title{font-size:14px;font-weight:600}
+.dsh-rb-header{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.dsh-rb-close{appearance:none;border:0;background:transparent;color:color-mix(in srgb,CanvasText 60%,transparent);font-size:18px;line-height:1;padding:0 2px;cursor:pointer}
+.dsh-rb-close:hover{color:CanvasText}
+.dsh-rb-body{color:color-mix(in srgb,CanvasText 78%,transparent)}
+.dsh-rb-body[hidden]{display:none}
+.dsh-rb-check{display:flex;align-items:center;gap:7px;font-size:12.5px;cursor:pointer;user-select:none;color:color-mix(in srgb,CanvasText 82%,transparent)}
+.dsh-rb-check input{margin:0;cursor:pointer}
+.dsh-rb-check[hidden]{display:none}
+.dsh-rb-error{font-size:12px;color:#e5484d;word-break:break-word}
+.dsh-rb-error[hidden]{display:none}
+.dsh-rb-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:2px}
+.dsh-rb-btn2{appearance:none;border:1px solid color-mix(in srgb,CanvasText 16%,transparent);background:transparent;color:inherit;font:inherit;font-size:12.5px;padding:6px 14px;border-radius:8px;cursor:pointer}
+.dsh-rb-btn2:hover{background:rgba(128,128,128,.12)}
+.dsh-rb-btn2[data-primary="true"]{border-color:transparent;background:#3b82f6;color:#fff}
+.dsh-rb-btn2[data-primary="true"]:hover{background:#2f74e0}
+.dsh-rb-btn2[disabled]{opacity:.55;cursor:default}
+`
+
+    function ensureStyles() {
+      if (typeof document !== 'object' || document.head === undefined) return
+      if (document.querySelector(`style[data-plugin="${NS}"]`) !== null) return
+      const style = document.createElement('style')
+      style.setAttribute('data-plugin', NS)
+      style.textContent = CSS
+      document.head.appendChild(style)
+    }
+
+    // ── pure helpers ────────────────────────────────────────────────────────
+
+    function messageTextOf(content) {
+      if (typeof content === 'string') return content.trim()
+      if (!Array.isArray(content)) return ''
+      const parts = []
+      for (const part of content) {
+        if (part === null || typeof part !== 'object') continue
+        if (part.type === 'text' && typeof part.text === 'string') parts.push(part.text)
+      }
+      return parts.join('\n').trim()
+    }
+
+    function rollbackBoundary(seq) {
+      if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) return null
+      if (seq <= 1) return null
+      return seq - 1
+    }
+
+    function turnNumberOfLocation(location) {
+      if (location === null || typeof location !== 'object') return null
+      if (location.kind !== 'turn' && location.kind !== 'step') return null
+      const turn = location.turn
+      if (typeof turn === 'number') return Number.isSafeInteger(turn) ? turn : null
+      if (turn !== null && typeof turn === 'object' && typeof turn.turn === 'number') {
+        return Number.isSafeInteger(turn.turn) ? turn.turn : null
+      }
+      return null
+    }
+
+    function describeError(error, t) {
+      const code =
+        error !== null && typeof error === 'object' && error.rpcError !== null && typeof error.rpcError === 'object'
+          ? error.rpcError.code
+          : undefined
+      if (code === 'session/fork-unavailable') return t('error.unavailable')
+      const message = error !== null && typeof error === 'object' && typeof error.message === 'string' ? error.message : ''
+      return message === '' ? String(error) : message
+    }
+
+    function sleep(milliseconds) {
+      return new Promise((resolve) => setTimeout(resolve, milliseconds))
+    }
+
+    // ── conversation lookup ─────────────────────────────────────────────────
+
+    /** All conversations the client currently keeps bound, newest interface. */
+    function boundConversations(uiConversation) {
+      const bindings = uiConversation?.bindings
+      if (bindings === undefined || bindings === null) return []
+      const values = bindings.values
+      if (values === undefined || values === null) return []
+      try {
+        return Array.from(values)
+      } catch (error) {
+        return []
+      }
+    }
+
+    /** The chat projection snapshot of the session a record belongs to. */
+    function chatSnapshotFor(uiConversation, sessionId) {
+      for (const record of boundConversations(uiConversation)) {
+        const source = record?.source
+        const recordSessionId = source !== null && typeof source === 'object' ? source.sessionId : undefined
+        if (recordSessionId !== sessionId) continue
+        try {
+          const chat = record.binding?.target?.('chat')
+          const snapshot = typeof chat?.getSnapshot === 'function' ? chat.getSnapshot() : undefined
+          if (snapshot !== undefined && snapshot !== null) return snapshot
+        } catch (error) {
+          return undefined
+        }
+      }
+      return undefined
+    }
+
+    /**
+     * Find the message node that belongs to one rendered user bubble.
+     * `key` is the chat node key carried by the bubble wrapper, so the lookup
+     * also tells us which session the bubble belongs to.
+     */
+    function messageInfo(uiConversation, key) {
+      for (const record of boundConversations(uiConversation)) {
+        const source = record?.source
+        const sessionId = source !== null && typeof source === 'object' ? source.sessionId : undefined
+        if (typeof sessionId !== 'string' || sessionId === '') continue
+        let chat
+        try {
+          chat = record.binding?.target?.('chat')
+        } catch (error) {
+          continue
+        }
+        const snapshot = typeof chat?.getSnapshot === 'function' ? chat.getSnapshot() : undefined
+        const node = snapshot?.nodes?.get?.(key)
+        if (node === undefined || node === null) continue
+        const seq =
+          typeof node.data?.seq === 'number'
+            ? node.data.seq
+            : typeof node.anchorSeq === 'number'
+              ? node.anchorSeq
+              : null
+        const turnNumber = turnNumberOfLocation(node.location)
+        const turn = turnNumber === null ? undefined : snapshot?.timeline?.turns?.get?.(turnNumber)
+        return {
+          sessionId,
+          seq,
+          atSeq: rollbackBoundary(seq),
+          text: messageTextOf(node.data?.content),
+          turnNumber,
+          running: turn !== undefined && turn !== null && turn.status === 'open',
+        }
+      }
+      return null
+    }
+
+    // ── rewind (same session) ───────────────────────────────────────────────
+
+    const HIDDEN_KEY = 'dsh-message-rollback:hidden'
+
+    function readHiddenMap() {
+      try {
+        const raw = window.localStorage.getItem(HIDDEN_KEY)
+        if (typeof raw !== 'string' || raw === '') return {}
+        const parsed = JSON.parse(raw)
+        return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+      } catch (error) {
+        return {}
+      }
+    }
+
+    function writeHiddenMap(map) {
+      try {
+        window.localStorage.setItem(HIDDEN_KEY, JSON.stringify(map))
+      } catch (error) {
+        /* storage may be unavailable; the rollback still holds for this page */
+      }
+    }
+
+    function rememberHidden(sessionId, entry) {
+      const map = readHiddenMap()
+      map[sessionId] = {
+        atSeq: entry.atSeq,
+        key: typeof entry.key === 'string' && entry.key !== '' ? entry.key : null,
+        keys: Array.isArray(entry.keys) ? entry.keys.filter((key) => typeof key === 'string' && key !== '') : [],
+      }
+      writeHiddenMap(map)
+    }
+
+    /** Remembered rollback of one session: `{ atSeq, key, keys }`, null when absent. */
+    function hiddenBoundary(sessionId) {
+      const value = readHiddenMap()[sessionId]
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+        return { atSeq: value, key: null, keys: [] }
+      }
+      if (value === null || typeof value !== 'object') return null
+      const atSeq =
+        typeof value.atSeq === 'number' && Number.isSafeInteger(value.atSeq) && value.atSeq >= 0 ? value.atSeq : 0
+      const key = typeof value.key === 'string' && value.key !== '' ? value.key : null
+      const keys = Array.isArray(value.keys) ? value.keys.filter((item) => typeof item === 'string' && item !== '') : []
+      return { atSeq, key, keys }
+    }
+
+    /** Map of rendered chat node key → event seq, from a chat projection snapshot. */
+    function nodeSeqMap(snapshot) {
+      const map = new Map()
+      const nodes = snapshot?.nodes
+      if (nodes === undefined || nodes === null) return map
+      const remember = (node, key) => {
+        const seq =
+          typeof node?.data?.seq === 'number'
+            ? node.data.seq
+            : typeof node?.anchorSeq === 'number'
+              ? node.anchorSeq
+              : null
+        if (seq !== null) map.set(String(key), seq)
+      }
+      if (typeof nodes.forEach === 'function') nodes.forEach((node, key) => remember(node, key))
+      else if (typeof nodes.entries === 'function') for (const [key, node] of nodes.entries()) remember(node, key)
+      return map
+    }
+
+    /** All chat node elements in document order, with the key each one carries. */
+    function chatNodeElements() {
+      const nodes = []
+      for (const element of document.querySelectorAll('[data-chat-node-key]')) {
+        const key = element.getAttribute('data-chat-node-key')
+        if (typeof key === 'string' && key !== '') nodes.push({ element, key })
+      }
+      return nodes
+    }
+
+    /**
+     * Keys of the anchor message and of every message that was rendered after it
+     * at rewind time. The explicit list is persisted so that messages sent
+     * *after* the rollback stay visible (DOM order alone would hide them too).
+     */
+    function keysFromAnchor(anchorKey) {
+      if (typeof anchorKey !== 'string' || anchorKey === '') return []
+      const nodes = chatNodeElements()
+      const index = nodes.findIndex((node) => node.key === anchorKey)
+      if (index < 0) return []
+      return nodes.slice(index).map((node) => node.key)
+    }
+
+    function setHidden(element, hidden) {
+      if (hidden) {
+        element.style.display = 'none'
+        element.classList?.add('dsh-rb-hidden')
+        element.dataset.rollbackHidden = 'true'
+      } else {
+        element.style.display = ''
+        element.classList?.remove('dsh-rb-hidden')
+        delete element.dataset.rollbackHidden
+      }
+    }
+
+    /* ── shadowed ranges (authoritative, read back from the session log) ─────── */
+
+    /**
+     * Shadowed ranges reported by the host. Each entry is
+     * `{ start, end, seq }`: the inclusive range of hidden nodes plus the seq of
+     * the replacement node that DSH renders as a transcript row of its own.
+     */
+    const rangeCache = new Map()
+
+    function clearRangesCache() {
+      rangeCache.clear()
+    }
+
+    function normaliseRange(value) {
+      if (Array.isArray(value) && value.length >= 2) {
+        const [start, end] = value
+        if (Number.isSafeInteger(start) === false || Number.isSafeInteger(end) === false) return null
+        return { start, end, seq: null }
+      }
+      if (value === null || typeof value !== 'object') return null
+      const start = value.startSeq
+      const end = value.endSeq
+      if (Number.isSafeInteger(start) === false || Number.isSafeInteger(end) === false) return null
+      const seq = Number.isSafeInteger(value.seq) ? value.seq : null
+      return { start, end, seq }
+    }
+
+    function cacheRanges(sessionId, ranges) {
+      if (typeof sessionId !== 'string' || sessionId === '') return
+      const list = Array.isArray(ranges) ? ranges.map(normaliseRange).filter((item) => item !== null) : []
+      rangeCache.set(sessionId, list)
+    }
+
+    function addRange(sessionId, startSeq, endSeq, seq) {
+      if (Number.isSafeInteger(startSeq) === false || Number.isSafeInteger(endSeq) === false) return
+      const marker = Number.isSafeInteger(seq) ? seq : null
+      const ranges = rangeCache.get(sessionId) ?? []
+      for (const entry of ranges) {
+        if (entry.start === startSeq && entry.end === endSeq && entry.seq === marker) return
+      }
+      rangeCache.set(sessionId, [...ranges, { start: startSeq, end: endSeq, seq: marker }])
+    }
+
+    /** Node keys hidden by a cached range (its span, or the replacement row itself). */
+    function keysInRanges(uiConversation) {
+      const wanted = new Set()
+      for (const record of boundConversations(uiConversation)) {
+        const sessionId = record?.source?.sessionId
+        if (typeof sessionId !== 'string' || sessionId === '') continue
+        const ranges = rangeCache.get(sessionId)
+        if (Array.isArray(ranges) === false || ranges.length === 0) continue
+        const seqMap = nodeSeqMap(chatSnapshotFor(uiConversation, sessionId))
+        for (const [key, seq] of seqMap) {
+          for (const entry of ranges) {
+            if ((seq >= entry.start && seq <= entry.end) || (entry.seq !== null && seq === entry.seq)) {
+              wanted.add(key)
+              break
+            }
+          }
+        }
+      }
+      return wanted
+    }
+
+    /**
+     * Ask the host which ranges this session already shadowed. Cheap and
+     * cached per session, so a reload or a rewind from another window keeps the
+     * transcript consistent even for rollbacks made before keys were captured.
+     */
+    const rangesAttempts = new Map()
+    async function refreshRanges(uiConversation, onChanged) {
+      const now = Date.now()
+      for (const record of boundConversations(uiConversation)) {
+        const sessionId = record?.source?.sessionId
+        if (typeof sessionId !== 'string' || sessionId === '' || rangeCache.has(sessionId)) continue
+        const attemptedAt = rangesAttempts.get(sessionId) ?? 0
+        if (now - attemptedAt < 1500) continue
+        rangesAttempts.set(sessionId, now)
+        try {
+          const response = await fetch(RANGES_ROUTE, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId }),
+          })
+          const data = await response.json()
+          if (response.ok === true && data?.ok === true) {
+            cacheRanges(sessionId, data.ranges)
+            report('ranges', { sessionId, count: Array.isArray(data.ranges) ? data.ranges.length : -1 })
+            if (typeof onChanged === 'function') onChanged()
+          } else {
+            report('ranges-failed', { sessionId, status: response.status, body: data })
+          }
+        } catch (error) {
+          report('ranges-error', { sessionId, message: error instanceof Error ? error.message : String(error) })
+        }
+      }
+    }
+
+    /**
+     * Reconcile the transcript with every remembered rollback of the sessions on
+     * screen: hide the nodes inside the shadowed ranges (plus the replacement row
+     * itself) and restore anything an earlier wider rule had hidden.
+     * Returns how many elements ended up hidden.
+     */
+    let lastReconcileKeys = []
+
+    function reconcileHidden(uiConversation) {
+      const wanted = new Set()
+      for (const record of boundConversations(uiConversation)) {
+        const sessionId = record?.source?.sessionId
+        if (typeof sessionId !== 'string' || sessionId === '') continue
+        const entry = hiddenBoundary(sessionId)
+        if (entry === null) continue
+        const keys = entry.keys.length > 0 ? entry.keys : entry.key === null ? [] : [entry.key]
+        for (const key of keys) wanted.add(key)
+      }
+      for (const key of keysInRanges(uiConversation)) {
+        wanted.add(key)
+      }
+      lastReconcileKeys = [...wanted]
+      let hidden = 0
+      for (const { element, key } of chatNodeElements()) {
+        const hide = wanted.has(key)
+        if (hide) hidden += 1
+        if (hide === true || element.dataset?.rollbackHidden === 'true') setHidden(element, hide)
+      }
+      return hidden
+    }
+
+    async function rewindSession(info, restoreFiles) {
+      const response = await fetch(REWIND_ROUTE, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: info.sessionId, atSeq: info.atSeq, restoreFiles }),
+      })
+      let data = null
+      try {
+        data = await response.json()
+      } catch (error) {
+        data = null
+      }
+      if (response.ok !== true || data?.ok !== true) {
+        const message =
+          typeof data?.error === 'string' && data.error !== '' ? data.error : `rewind failed (${response.status})`
+        throw new Error(message)
+      }
+      return data
+    }
+
+    /** Put the message text back into the composer of the same session. */
+    async function prefillDraft(ctx, sessionId, text) {
+      const input = ctx.conversation?.input
+      if (input === undefined || input === null || typeof input.requestDraftInitialization !== 'function') return false
+      if (typeof text !== 'string' || text.trim() === '') return false
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        try {
+          const binding = ctx.sessions.binding?.(sessionId)
+          if (binding !== undefined && binding !== null) {
+            const result = input.requestDraftInitialization(binding, {
+              prompt: text,
+              whenDraftExists: 'replace',
+            })
+            if (result === 'applied' || result === 'preserved') return true
+          }
+        } catch (error) {
+          /* the shell may not be mounted yet; retry */
+        }
+        await sleep(100)
+      }
+      return false
+    }
+
+    // ── icon & button ───────────────────────────────────────────────────────
+
+    const SVG_NS = 'http://www.w3.org/2000/svg'
+
+    function rewindIcon() {
+      const svg = document.createElementNS(SVG_NS, 'svg')
+      svg.setAttribute('viewBox', '0 0 16 16')
+      svg.setAttribute('width', '16')
+      svg.setAttribute('height', '16')
+      svg.setAttribute('fill', 'none')
+      svg.setAttribute('stroke', 'currentColor')
+      svg.setAttribute('stroke-width', '1.4')
+      svg.setAttribute('stroke-linecap', 'round')
+      svg.setAttribute('stroke-linejoin', 'round')
+      svg.setAttribute('aria-hidden', 'true')
+      for (const d of ['M2.5 6.1h6.8a3.85 3.85 0 0 1 0 7.7H5.7', 'M5.2 3.1 2.1 6.1l3.1 3']) {
+        const path = document.createElementNS(SVG_NS, 'path')
+        path.setAttribute('d', d)
+        svg.appendChild(path)
+      }
+      return svg
+    }
+
+    function actionsRowOf(wrapper) {
+      const row = wrapper.querySelector('[data-clock="start"]')
+      return row === null ? undefined : row
+    }
+
+    function buildButton(t, onClick) {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = 'dsh-rb-btn'
+      button.setAttribute('aria-label', t('action.label'))
+      button.appendChild(rewindIcon())
+      button.addEventListener('mousedown', (event) => event.preventDefault())
+      button.addEventListener('click', onClick)
+      return button
+    }
+
+    // ── dialog ──────────────────────────────────────────────────────────────
+
+    function createDialog(t, onConfirm) {
+      const overlay = document.createElement('div')
+      overlay.className = 'dsh-rb-overlay'
+      overlay.hidden = true
+
+      const panel = document.createElement('div')
+      panel.className = 'dsh-rb-panel'
+      panel.setAttribute('role', 'dialog')
+      panel.setAttribute('aria-modal', 'true')
+
+      const header = document.createElement('div')
+      header.className = 'dsh-rb-header'
+
+      const title = document.createElement('div')
+      title.className = 'dsh-rb-title'
+      title.textContent = t('dialog.title')
+
+      const closeMark = document.createElement('button')
+      closeMark.type = 'button'
+      closeMark.className = 'dsh-rb-close'
+      closeMark.setAttribute('aria-label', t('dialog.cancel'))
+      closeMark.textContent = '×'
+
+      header.append(title, closeMark)
+
+      const body = document.createElement('div')
+      body.className = 'dsh-rb-body'
+      body.textContent = t('dialog.body')
+
+      const files = document.createElement('label')
+      files.className = 'dsh-rb-check'
+      const filesInput = document.createElement('input')
+      filesInput.type = 'checkbox'
+      filesInput.checked = true
+      const filesText = document.createElement('span')
+      filesText.textContent = t('dialog.filesLabel')
+      files.append(filesInput, filesText)
+
+      const error = document.createElement('div')
+      error.className = 'dsh-rb-error'
+      error.hidden = true
+
+      const actions = document.createElement('div')
+      actions.className = 'dsh-rb-actions'
+
+      const cancel = document.createElement('button')
+      cancel.type = 'button'
+      cancel.className = 'dsh-rb-btn2'
+      cancel.dataset.secondary = 'true'
+      cancel.textContent = t('dialog.cancel')
+
+      const confirm = document.createElement('button')
+      confirm.type = 'button'
+      confirm.className = 'dsh-rb-btn2'
+      confirm.dataset.primary = 'true'
+      confirm.textContent = t('dialog.confirm')
+
+      actions.append(cancel, confirm)
+      panel.append(header, body, files, error, actions)
+      overlay.appendChild(panel)
+
+      let busy = false
+
+      const setError = (message) => {
+        error.hidden = message === undefined
+        error.textContent = message === undefined ? '' : message
+      }
+
+      const setBusy = (value) => {
+        busy = value === true
+        cancel.disabled = busy
+        cancel.hidden = busy
+        closeMark.disabled = busy
+        confirm.disabled = busy
+        confirm.textContent = busy ? t('dialog.busy') : t('dialog.confirm')
+      }
+
+      const close = () => {
+        busy = false
+        overlay.hidden = true
+        cancel.hidden = false
+        cancel.disabled = false
+        closeMark.disabled = false
+        confirm.disabled = false
+        confirm.textContent = t('dialog.confirm')
+        setError(undefined)
+      }
+
+      cancel.addEventListener('click', close)
+      closeMark.addEventListener('click', close)
+      overlay.addEventListener('mousedown', (event) => {
+        if (event.target === overlay && !busy) close()
+      })
+      confirm.addEventListener('click', () => {
+        if (busy) return
+        setError(undefined)
+        onConfirm({ restoreFiles: filesInput.checked === true, close, setError, setBusy })
+      })
+
+      return {
+        overlay,
+        panel,
+        open() {
+          busy = false
+          filesInput.checked = true
+          files.hidden = false
+          cancel.hidden = false
+          cancel.disabled = false
+          closeMark.disabled = false
+          confirm.disabled = false
+          confirm.textContent = t('dialog.confirm')
+          setError(undefined)
+          overlay.hidden = false
+          confirm.focus?.()
+        },
+        close,
+      }
+    }
+
+    // ── mount ───────────────────────────────────────────────────────────────
+
+    function createController(ctx, t) {
+      const mounted = new WeakMap()
+      let queued = false
+      let disposed = false
+      let dialog = null
+      let active = null
+      let busy = false
+
+      const uiConversation = ctx.uiConversation
+      const sessions = ctx.sessions
+
+      /**
+       * Rewind inside the same session: stop a running reply, shadow everything
+       * past the boundary on the host, optionally revert this turn's files,
+       * hide the messages locally and hand the text back to the composer.
+       */
+      async function rollback(info, restoreFiles) {
+        busy = true
+        try {
+          if (info.running) {
+            try {
+              await sessions?.binding?.(info.sessionId)?.session?.cancel?.()
+            } catch (error) {
+              /* the host will refuse to shadow a live turn; report below */
+            }
+          }
+          const data = await rewindSession(info, restoreFiles === true)
+          const keys = keysFromAnchor(info.key)
+          rememberHidden(info.sessionId, { atSeq: info.atSeq, key: info.key, keys })
+          addRange(info.sessionId, data?.shadow?.startSeq, data?.shadow?.endSeq, data?.shadow?.seq)
+          const hiddenCount = reconcileHidden(uiConversation)
+          const prefilled = await prefillDraft({ conversation: ctx.conversation, sessions }, info.sessionId, info.text)
+          if (typeof console === 'object' && console !== null && typeof console.info === 'function') {
+            console.info(`[${NS}] rewound`, { shadow: data?.shadow, files: data?.files, hiddenCount, prefilled })
+          }
+          report('rewound', { shadow: data?.shadow ?? null, files: data?.files ?? null, hiddenCount, prefilled })
+          return { data, prefilled, hiddenCount }
+        } catch (error) {
+          const message = describeError(error, t)
+          if (typeof console === 'object' && console !== null && typeof console.warn === 'function') {
+            console.warn(`[${NS}] rollback failed:`, error)
+          }
+          return { error: message }
+        } finally {
+          busy = false
+        }
+      }
+
+      function getDialog() {
+        if (dialog !== null) return dialog
+        dialog = createDialog(t, ({ restoreFiles, close, setError, setBusy }) => {
+          if (active === null || busy) return
+          const info = active
+          setBusy(true)
+          void rollback(info, restoreFiles === true).then((outcome) => {
+            if (outcome?.error !== undefined) {
+              setBusy(false)
+              setError(`${t('dialog.failed')}: ${outcome.error}`)
+              return
+            }
+            active = null
+            close()
+          })
+        })
+        document.body.appendChild(dialog.overlay)
+        return dialog
+      }
+
+      function attach(wrapper, key) {
+        const info = messageInfo(uiConversation, key)
+        if (info === null) return false
+        const row = actionsRowOf(wrapper)
+        if (row === undefined) return false
+        // A hot-swapped bundle leaves the previous instance's buttons behind.
+        for (const stale of row.querySelectorAll('button.dsh-rb-btn')) stale.remove()
+        const button = buildButton(t, () => {
+          const latest = messageInfo(uiConversation, key)
+          if (latest === null || latest.atSeq === null) return
+          active = { ...latest, key }
+          getDialog().open(latest)
+        })
+        if (info.atSeq === null) {
+          button.dataset.disabled = 'true'
+          button.setAttribute('aria-disabled', 'true')
+          button.title = t('action.disabled')
+        } else {
+          button.title = info.running ? t('action.runningHint') : t('action.hint')
+        }
+        row.appendChild(button)
+        mounted.set(wrapper, { button, key })
+        return true
+      }
+
+      let reportedHidden = -1
+      function scan() {
+        if (disposed) return
+        const wrappers = document.querySelectorAll('[data-chat-node-key][data-chat-flow-kind="user"]')
+        for (const wrapper of wrappers) {
+          const record = mounted.get(wrapper)
+          if (record !== undefined && record.button.isConnected) continue
+          const key = wrapper.getAttribute('data-chat-node-key')
+          if (typeof key !== 'string' || key === '') continue
+          attach(wrapper, key)
+        }
+        refreshRanges(uiConversation, schedule)
+        const hidden = reconcileHidden(uiConversation)
+        if (hidden !== reportedHidden) {
+          reportedHidden = hidden
+          report('reconcile', { hidden, keys: lastReconcileKeys })
+        }
+      }
+
+      function schedule() {
+        if (queued || disposed) return
+        queued = true
+        const run = () => {
+          queued = false
+          scan()
+        }
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run)
+        else setTimeout(run, 16)
+      }
+
+      const observer = new MutationObserver(schedule)
+      observer.observe(document.body, { childList: true, subtree: true })
+
+      const onResize = () => schedule()
+      if (typeof window === 'object' && window !== null) window.addEventListener('resize', onResize)
+
+      scan()
+
+      const describeDom = () => {
+        try {
+          return {
+            nodeKeys: document.querySelectorAll('[data-chat-node-key]').length,
+            userRows: document.querySelectorAll('[data-chat-node-key][data-chat-flow-kind="user"]').length,
+            actionRows: document.querySelectorAll('[data-clock="start"]').length,
+            mountedButtons: document.querySelectorAll('.dsh-rb-btn').length,
+            hiddenNodes: document.querySelectorAll('[data-rollback-hidden="true"]').length,
+            bindings: boundConversations(uiConversation).length,
+            services: {
+              sessions: sessions !== undefined,
+              conversation: ctx.conversation !== undefined,
+              uiConversation: uiConversation !== undefined,
+            },
+          }
+        } catch (error) {
+          return { error: String(error) }
+        }
+      }
+
+      report('mount', describeDom())
+
+      let diagnosticTicks = 0
+      const diagnosticTimer = setInterval(() => {
+        if (disposed || diagnosticTicks >= 5) {
+          clearInterval(diagnosticTimer)
+          return
+        }
+        diagnosticTicks += 1
+        report('scan', describeDom())
+      }, 2000)
+
+      return {
+        dispose() {
+          disposed = true
+          clearInterval(diagnosticTimer)
+          observer.disconnect()
+          if (typeof window === 'object' && window !== null) window.removeEventListener('resize', onResize)
+          for (const wrapper of document.querySelectorAll('[data-chat-node-key][data-chat-flow-kind="user"]')) {
+            for (const stale of wrapper.querySelectorAll('button.dsh-rb-btn')) stale.remove()
+          }
+          dialog?.overlay?.remove()
+          dialog = null
+          active = null
+        },
+      }
+    }
+
+    function apply(ctx) {
+      report('apply', { hasBody: typeof document === 'object' && document.body !== undefined })
+      ensureStyles()
+      ctx.effect(() => {
+        try {
+          const dictionary = detectDictionary()
+          const translate = (key) => dictionary[key] ?? key
+          const controller = createController(ctx, translate)
+          if (typeof console === 'object' && console !== null && typeof console.info === 'function') {
+            console.info(`[${NS}] active`)
+          }
+          return () => controller.dispose()
+        } catch (error) {
+          report('apply-error', { message: String(error), stack: error instanceof Error ? String(error.stack) : '' })
+          throw error
+        }
+      }, 'message-rollback: rollback button')
+    }
+
+    return {
+      inject: ['sessions', 'uiConversation', 'conversation'],
+      apply,
+      __test: {
+        NS,
+        zh,
+        en,
+        messageTextOf,
+        rollbackBoundary,
+        turnNumberOfLocation,
+        describeError,
+        messageInfo,
+        nodeSeqMap,
+        keysFromAnchor,
+        chatNodeElements,
+        reconcileHidden,
+        chatSnapshotFor,
+        cacheRanges,
+        clearRangesCache,
+        addRange,
+        keysInRanges,
+        readHiddenMap,
+        writeHiddenMap,
+        hiddenBoundary,
+        rewindSession,
+        rewindBoundary: rollbackBoundary,
+        prefillDraft,
+      },
+    }
+    })()
+
+    const promptTest = promptHalf.__test ?? {}
+    const rollbackTest = rollbackHalf.__test ?? {}
+    // zh / en exist in both halves, so keep both namespaces instead of
+    // letting the rollback dictionary shadow the scenario labels.
+    const __test = {
+      ...promptTest,
+      ...rollbackTest,
+      zh: promptTest.zh,
+      en: promptTest.en,
+      rollbackZh: rollbackTest.zh,
+      rollbackEn: rollbackTest.en,
+    }
+
+    return {
+      __test,
+      inject: Array.from(new Set([...(promptHalf.inject ?? []), ...(rollbackHalf.inject ?? [])])),
+      apply(ctx) {
+        promptHalf.apply(ctx)
+        rollbackHalf.apply(ctx)
+      },
+    }
   },
-});
+})
